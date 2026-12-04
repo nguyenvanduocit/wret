@@ -3,13 +3,14 @@
 //! capture → explore a live site in CloakBrowser, record every request and the UI state graph
 //! browse  → open the offline replica (all traffic answered from the archive)
 //! verify  → property-based check that the replica behaves like the recording
-//! apis    → list the API endpoints the site called
+//! apis    → list the API endpoints the site called, optionally as an OpenAPI 3.1 spec
 
 mod archive;
 mod browser;
 mod capture;
 mod filter;
 mod graph;
+mod openapi;
 mod probe;
 mod verify;
 
@@ -49,7 +50,12 @@ enum Command {
     /// Check that the offline replica behaves like the recording
     Verify(VerifyArgs),
     /// List the API endpoints (XHR/fetch) recorded in an archive
-    Apis { archive: PathBuf },
+    Apis {
+        archive: PathBuf,
+        /// Also write an OpenAPI 3.1 spec (JSON) inferred from the recorded traffic
+        #[arg(long, value_name = "FILE")]
+        openapi: Option<PathBuf>,
+    },
 }
 
 #[derive(Args)]
@@ -187,7 +193,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Capture(args) => capture(args).await,
         Command::Browse { archive, browser } => browse(&archive, &browser.options()?).await,
         Command::Verify(args) => verify(args).await,
-        Command::Apis { archive } => apis(&archive),
+        Command::Apis { archive, openapi } => apis(&archive, openapi.as_deref()),
     }
 }
 
@@ -312,8 +318,9 @@ async fn verify(args: VerifyArgs) -> Result<ExitCode> {
     }
 }
 
-fn apis(archive: &std::path::Path) -> Result<ExitCode> {
-    let (recorded, _) = ArchiveDir::open(archive)?.load()?;
+fn apis(archive: &std::path::Path, openapi: Option<&std::path::Path>) -> Result<ExitCode> {
+    let dir = ArchiveDir::open(archive)?;
+    let (recorded, _) = dir.load()?;
     for ep in api_endpoints(&recorded.exchanges) {
         let statuses: Vec<String> = ep.statuses.iter().map(i64::to_string).collect();
         println!(
@@ -322,6 +329,16 @@ fn apis(archive: &std::path::Path) -> Result<ExitCode> {
             ep.url,
             statuses.join(","),
             ep.calls
+        );
+    }
+    if let Some(out) = openapi {
+        let spec = openapi::build_spec(&recorded.exchanges, |hash| dir.body(hash).ok());
+        let paths = spec["paths"].as_object().map_or(0, |p| p.len());
+        std::fs::write(out, serde_json::to_vec_pretty(&spec)?)
+            .with_context(|| format!("write {}", out.display()))?;
+        println!(
+            "wrote OpenAPI 3.1 spec ({paths} paths) to {}",
+            out.display()
         );
     }
     Ok(ExitCode::SUCCESS)

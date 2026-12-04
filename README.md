@@ -18,7 +18,9 @@ wret drives a real browser (CloakBrowser, a stealth Chromium build from the
    walk against the archive, and checks that every step lands on the recorded
    state (same URL, same page content) with every document, script, stylesheet
    and API call answered. A failure shrinks to the shortest walk that reproduces it.
-4. **apis**: lists the API endpoints the site called.
+4. **apis**: lists the API endpoints the site called. `--openapi spec.json` also
+   writes an OpenAPI 3.1 spec inferred from that traffic: id-like path segments
+   become path params, and JSON bodies become merged schemas with one example.
 
 The replica is **replay-only**: it serves what was recorded. A request that was
 never seen during capture is reported as missing, not invented.
@@ -41,6 +43,7 @@ wret capture https://app.example.com/ -o archive
 
 # What did the site call?
 wret apis archive
+wret apis archive --openapi spec.json   # also as an OpenAPI 3.1 spec
 
 # Offline replica in a browser window
 wret browse archive
