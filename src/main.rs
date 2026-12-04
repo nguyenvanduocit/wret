@@ -4,6 +4,7 @@
 //! browse  → open the offline replica (all traffic answered from the archive)
 //! verify  → property-based check that the replica behaves like the recording
 //! apis    → list the API endpoints the site called, optionally as an OpenAPI 3.1 spec
+//! serve   → the offline replica as an HTTP(S) proxy for any browser
 
 mod archive;
 mod browser;
@@ -12,8 +13,10 @@ mod filter;
 mod graph;
 mod openapi;
 mod probe;
+mod serve;
 mod verify;
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -55,6 +58,16 @@ enum Command {
         /// Also write an OpenAPI 3.1 spec (JSON) inferred from the recorded traffic
         #[arg(long, value_name = "FILE")]
         openapi: Option<PathBuf>,
+    },
+    /// Serve the offline replica as an HTTP(S) proxy, usable from any browser
+    Serve {
+        archive: PathBuf,
+        /// Port to listen on
+        #[arg(long, default_value_t = 8899)]
+        port: u16,
+        /// Address to listen on
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: IpAddr,
     },
 }
 
@@ -194,6 +207,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Browse { archive, browser } => browse(&archive, &browser.options()?).await,
         Command::Verify(args) => verify(args).await,
         Command::Apis { archive, openapi } => apis(&archive, openapi.as_deref()),
+        Command::Serve {
+            archive,
+            port,
+            bind,
+        } => {
+            serve::run(&archive, std::net::SocketAddr::new(bind, port)).await?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 

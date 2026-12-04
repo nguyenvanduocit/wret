@@ -17,12 +17,14 @@ make test      # cargo test (unit tests of the pure core, no browser)
 make install   # cargo install --path .
 ```
 
-If the global cargo `build-dir` (`/Volumes/Data/rust-build`) is not mounted, prefix
-commands with `CARGO_BUILD_BUILD_DIR=$PWD/target/build`.
+If `/Volumes/Data` (global cargo `build-dir` and the sccache cache) is not mounted, prefix
+commands with `CARGO_BUILD_BUILD_DIR=$PWD/target/build CARGO_BUILD_RUSTC_WRAPPER= RUSTC_WRAPPER=`.
 
-End-to-end check (the real surface): capture a site, stop its server, then
-`wret verify <archive>` must PASS. Also corrupt one body in `bodies/` and confirm
-verify FAILS with a shrunk walk.
+End-to-end check (the real surface): `tests/e2e/run.sh` (after `cargo build --release`).
+It captures `tests/e2e/site` (browser storage, Range, long-poll, cross-site iframe,
+lazy content), stops the site, requires `verify` to PASS, then tampers one body and
+requires `verify` to FAIL. CI runs it with stock Chrome (`WRET_BROWSER_ARGS`).
+Never stop wret processes with `pkill -x wret`: it kills every session's runs.
 
 ## Architecture
 
@@ -38,7 +40,8 @@ Functional core (pure, unit-tested) vs imperative shell (browser I/O):
 | `src/probe.rs` | shell: JS run in the page (list candidates, click, observe) |
 | `src/capture.rs` | breadth-first exploration that builds the state graph |
 | `src/verify.rs` | proptest property over random walks; coverage report |
-| `src/main.rs` | clap CLI: `capture`, `browse`, `verify`, `apis [--openapi FILE]` |
+| `src/serve.rs` | `wret serve`: HTTP forward proxy with TLS interception (per-archive CA, per-host leaf certs); pure core `Replica::answer`, `response_headers`, `target_url` |
+| `src/main.rs` | clap CLI: `capture`, `browse`, `verify`, `apis [--openapi FILE]`, `serve` |
 
 Decisions to keep:
 
@@ -48,4 +51,12 @@ Decisions to keep:
   constructors take no arguments, so a graph loaded at runtime would need a global.
 - Next.js `_rsc` is a SHA-256 of the router headers, not a random cache-buster. Keep
   it in the replay key.
+- chromiumoxide adds `--` to every arg: write switches WITHOUT dashes (`launch_args`),
+  or Chromium silently ignores them (`----fingerprint=...`). A unit test guards this.
+- Site isolation is turned off so cross-site iframes share the page's process and
+  its `Fetch` interception.
+- A `Navigate` action means "open in a fresh tab": cookies and storage of the recorded
+  origins are cleared first (`probe::perform`), in capture and verify alike.
+- Recording and replay handle requests sequentially: recording order decides which
+  response replay serves first. Parallel handling was measured with no gain.
 - Clippy denies `unwrap_used`, `expect_used`, `panic`; `unsafe_code` is forbidden.

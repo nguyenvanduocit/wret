@@ -256,6 +256,37 @@ pub fn plan_range(range: ByteRange, offset: u64, len: u64, total: u64) -> Option
     covered.then_some((start, end))
 }
 
+/// A `206 Partial Content` answer cut out of a recorded body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialReply {
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Answers `range` from the recorded exchange `ex` (whose body is `body`), if
+/// that recording holds every requested byte.
+pub fn range_reply(range: ByteRange, ex: &Exchange, body: &[u8]) -> Option<PartialReply> {
+    let len = body.len() as u64;
+    let (offset, total) = recorded_span(ex.status, &ex.headers, len)?;
+    let (start, end) = plan_range(range, offset, len, total)?;
+    let from = usize::try_from(start - offset).ok()?;
+    let to = usize::try_from(end - offset).ok()?;
+    let mut headers: Vec<(String, String)> = ex
+        .headers
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("content-range"))
+        .cloned()
+        .collect();
+    headers.push((
+        "Content-Range".into(),
+        format!("bytes {start}-{end}/{total}"),
+    ));
+    Some(PartialReply {
+        headers,
+        body: body.get(from..=to)?.to_vec(),
+    })
+}
+
 /// An API endpoint seen during capture (XHR/fetch traffic).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {

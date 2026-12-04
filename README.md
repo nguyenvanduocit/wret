@@ -21,6 +21,8 @@ wret drives a real browser (CloakBrowser, a stealth Chromium build from the
 4. **apis**: lists the API endpoints the site called. `--openapi spec.json` also
    writes an OpenAPI 3.1 spec inferred from that traffic: id-like path segments
    become path params, and JSON bodies become merged schemas with one example.
+5. **serve**: runs the replica as an HTTP(S) proxy, so any browser, on this
+   machine or another one, can open it.
 
 The replica is **replay-only**: it serves what was recorded. A request that was
 never seen during capture is reported as missing, not invented.
@@ -69,6 +71,27 @@ minimal failing walk from the root:
 
 Exit codes: `0` pass, `1` verification failed, `2` error.
 
+### Any browser: `wret serve`
+
+```
+wret serve archive --port 8899 [--bind 0.0.0.0]
+```
+
+`serve` is an HTTP forward proxy that answers every request from the archive,
+with the same matching rules as `browse`. HTTPS is intercepted with certificates
+signed by a CA that is created on the first run and stored in the archive
+(`ca.pem`, `ca.key.pem`). At startup it prints a ready-to-paste Chromium command line:
+
+```
+chromium --user-data-dir=$(mktemp -d) --proxy-server=http://127.0.0.1:8899 \
+  --proxy-bypass-list='<-loopback>' --ignore-certificate-errors-spki-list=<CA SPKI hash> https://app.example.com/
+```
+
+For other browsers, set the HTTP and HTTPS proxy to the printed address and trust
+`ca.pem` as a certificate authority. Each request is logged. A request that was not
+recorded gets `404` with header `x-wret: not-recorded` and a `MISS` line in the log.
+Keep `ca.key.pem` private: a browser that trusts `ca.pem` accepts any certificate it signs.
+
 ### Logged-in sites
 
 ```
@@ -99,13 +122,31 @@ The profile keeps cookies between runs. Pass the same `--profile-dir` to later r
   split states. From each state the explorer clicks interactive elements and
   follows same-origin links. Each link target is clicked once as a real user
   would (so client-side routers such as Next.js `<Link>` fetch their data) and
-  is then reused through a navigation cache.
+  is then reused through a navigation cache. After every action the page is
+  scrolled to the bottom and back, so lazy images and content that loads on
+  scroll are recorded. If the start page redirects to another origin
+  (`www.` → apex), exploration follows it.
+- **Clean state.** Every navigation opens the URL as a fresh tab would: cookies
+  and storage (localStorage, IndexedDB, ...) are cleared first, in capture and in
+  verify, so one walk cannot leak state into the next. With `--profile-dir` capture
+  keeps the profile (your login) untouched.
+- **Settling.** After an action the page counts as settled once the network is
+  idle. A request still open when the wait times out (long-poll, streaming) is
+  remembered and ignored afterwards; WebSocket and EventSource never count.
 - **Recording.** Responses are captured at the browser's network layer
   (`Fetch` domain, response stage), so content that JavaScript requests at runtime
-  is captured too. The cache and service workers are disabled during capture.
+  is captured too. The cache and service workers are disabled, and cross-site
+  iframes run in the page's process so their requests are captured as well.
+  The archive is saved after every new state and on Ctrl+C.
 - **Replay.** Requests match on method, URL (fragment dropped, query sorted),
   representation variant and request body. When only the body differs
-  (timestamps, nonces) the first recording is served and counted.
+  (timestamps, nonces) the first recording is served and counted. `Range`
+  requests (video, audio, resumable downloads) are cut out of any recording that
+  holds the requested bytes. A reply that cannot be built fails the request
+  instead of leaving the page waiting.
+- **Verification.** First every recorded transition is walked once (shortest
+  path from the start page), then proptest adds random walks. A failure reports
+  the walk up to the step that failed.
 - **Next.js App Router.** RSC payloads are told apart from the page HTML by the
   `RSC` / `Next-Router-Prefetch` headers. The `_rsc` query value stays part of
   the key because it is a hash of the router headers and names the exact payload.

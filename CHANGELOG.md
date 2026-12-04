@@ -15,6 +15,15 @@ Added:
 * `wret apis`: XHR/fetch endpoints seen during capture
 * `wret apis --openapi <FILE>`: OpenAPI 3.1 spec inferred from recorded API traffic (path templating, query params, request/response JSON schemas with examples)
 * Next.js App Router replay: RSC payloads told apart from HTML by request headers, `_rsc` kept as part of the key
+* `wret serve`: the replica as an HTTP(S) proxy for any browser (per-archive CA), with Range and HEAD support
+* capture scrolls each state (lazy content), follows a start-page redirect to another origin, records cross-site iframes, saves after every state and on Ctrl+C, and ignores long-poll requests when waiting for the page to settle
+* replay serves HTTP Range requests from recorded bodies and never leaves a request hanging
+* verify walks every recorded transition once before the random walks, clears cookies and storage on every navigation, and reports a failure up to the failing step
+* end-to-end test (`tests/e2e/run.sh`) and CI job
+
+Fixed:
+
+* browser flags were passed with a doubled `--` and ignored by Chromium (`--proxy`, `--user-agent`, CloakBrowser `--fingerprint`)
 
 ## goscrape (Go) — last changes before wret
 

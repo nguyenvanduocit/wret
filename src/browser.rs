@@ -26,8 +26,8 @@ use serde::de::DeserializeOwned;
 use tokio::task::JoinHandle;
 
 use crate::archive::{
-    ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, origins_of, parse_range, plan_range,
-    recorded_span, request_variant, sha256_hex,
+    ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, origins_of, parse_range, range_reply,
+    request_variant, sha256_hex,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -517,31 +517,13 @@ impl Replayer {
         for &i in self.index.candidates(key) {
             let ex = &self.exchanges[i];
             let Some(hash) = &ex.body else { continue };
-            let body = self.dir.body(hash)?;
-            let len = body.len() as u64;
-            let Some((offset, total)) = recorded_span(ex.status, &ex.headers, len) else {
-                continue;
-            };
-            let Some((start, end)) = plan_range(range, offset, len, total) else {
-                continue;
-            };
-            let from = usize::try_from(start - offset)?;
-            let to = usize::try_from(end - offset)?;
-            let mut headers: Vec<(String, String)> = ex
-                .headers
-                .iter()
-                .filter(|(k, _)| !k.eq_ignore_ascii_case("content-range"))
-                .cloned()
-                .collect();
-            headers.push((
-                "Content-Range".into(),
-                format!("bytes {start}-{end}/{total}"),
-            ));
-            return Ok(Some(Reply {
-                status: 206,
-                headers,
-                body: Some(body[from..=to].to_vec()),
-            }));
+            if let Some(part) = range_reply(range, ex, &self.dir.body(hash)?) {
+                return Ok(Some(Reply {
+                    status: 206,
+                    headers: part.headers,
+                    body: Some(part.body),
+                }));
+            }
         }
         Ok(None)
     }
