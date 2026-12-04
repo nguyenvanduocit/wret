@@ -32,12 +32,13 @@ Functional core (pure, unit-tested) vs imperative shell (browser I/O):
 |---|---|
 | `src/archive.rs` | core + disk: `Exchange`, `RequestKey`, `ReplayIndex` (request → recording), `request_variant` (Next.js RSC), `api_endpoints`, `ArchiveDir` (archive.json, graph.json, content-addressed `bodies/`) |
 | `src/graph.rs` | core: UI states, actions (`Navigate`, `Click`), edges, `walk(picks)`, page `fingerprint` |
+| `src/openapi.rs` | core: `build_spec`, OpenAPI 3.1 from recorded XHR/fetch exchanges (path templating, query params, JSON schema inference) |
 | `src/filter.rs` | core: exploration scope (same origin, include/exclude, default deny list) |
 | `src/browser.rs` | shell: launch CloakBrowser, `record` (Fetch at response stage), `replay` (Fetch at request stage), `settle` (network idle) |
 | `src/probe.rs` | shell: JS run in the page (list candidates, click, observe) |
 | `src/capture.rs` | breadth-first exploration that builds the state graph |
 | `src/verify.rs` | proptest property over random walks; coverage report |
-| `src/main.rs` | clap CLI: `capture`, `browse`, `verify`, `apis` |
+| `src/main.rs` | clap CLI: `capture`, `browse`, `verify`, `apis [--openapi FILE]` |
 
 Decisions to keep:
 
