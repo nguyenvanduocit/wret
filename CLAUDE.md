@@ -2,60 +2,49 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## Build and Development Commands
+## What this is
+
+`wret` (Website Reverse Engineering Toolkit): capture any website with a real
+browser (CloakBrowser over CDP), replay it offline, and verify with
+property-based tests that the replica behaves like the recording. Replay-only by
+design: the replica serves what was recorded and reports anything else as missing.
+
+## Commands
 
 ```bash
-# Run tests
-make test                    # or: go test -timeout 10s -race ./...
-
-# Run a single test
-go test -v -run TestFunctionName ./scraper
-
-# Lint code
-make lint                    # or: golangci-lint run
-
-# Install linters
-make install-linters
-
-# Build and install
-make install                 # or: go install -buildvcs=false .
-
-# Test coverage
-make test-coverage           # generate coverage report
-make test-coverage-web       # view coverage in browser
+make lint      # cargo fmt --check + cargo clippy --all-targets -D warnings
+make test      # cargo test (unit tests of the pure core, no browser)
+make install   # cargo install --path .
 ```
+
+If the global cargo `build-dir` (`/Volumes/Data/rust-build`) is not mounted, prefix
+commands with `CARGO_BUILD_BUILD_DIR=$PWD/target/build`.
+
+End-to-end check (the real surface): capture a site, stop its server, then
+`wret verify <archive>` must PASS. Also corrupt one body in `bodies/` and confirm
+verify FAILS with a shrunk walk.
 
 ## Architecture
 
-goscrape is a website scraper that downloads websites for offline browsing.
+Functional core (pure, unit-tested) vs imperative shell (browser I/O):
 
-**Core packages:**
+| File | Role |
+|---|---|
+| `src/archive.rs` | core + disk: `Exchange`, `RequestKey`, `ReplayIndex` (request → recording), `request_variant` (Next.js RSC), `api_endpoints`, `ArchiveDir` (archive.json, graph.json, content-addressed `bodies/`) |
+| `src/graph.rs` | core: UI states, actions (`Navigate`, `Click`), edges, `walk(picks)`, page `fingerprint` |
+| `src/filter.rs` | core: exploration scope (same origin, include/exclude, default deny list) |
+| `src/browser.rs` | shell: launch CloakBrowser, `record` (Fetch at response stage), `replay` (Fetch at request stage), `settle` (network idle) |
+| `src/probe.rs` | shell: JS run in the page (list candidates, click, observe) |
+| `src/capture.rs` | breadth-first exploration that builds the state graph |
+| `src/verify.rs` | proptest property over random walks; coverage report |
+| `src/main.rs` | clap CLI: `capture`, `browse`, `verify`, `apis` |
 
-- `main.go` - CLI entry point using `go-arg` for argument parsing. Handles two modes: scraping (`runScraper`) and serving downloaded content (`runServer`).
+Decisions to keep:
 
-- `scraper/` - Core scraping logic
-  - `scraper.go` - Main `Scraper` struct with URL queue processing. Uses breadth-first traversal with configurable depth limiting.
-  - `download.go` - HTTP downloading with retry logic
-  - `html.go` - HTML processing and URL reference fixing
-  - `url.go` - URL validation, normalization, and include/exclude filtering via regex
-  - `images.go` - JPEG/PNG quality reduction for disk space savings
-  - `server.go` - Local HTTP server for browsing downloaded content; maps clean URLs and Next.js RSC requests onto mirror files
-  - `nextjs.go` - Next.js app detection and mirroring (raw HTML, RSC payloads, `/_next/static/` discovery)
-
-- `htmlindex/` - HTML document indexing
-  - Parses HTML and indexes all URLs by tag type (a, img, link, script, etc.)
-  - `attributes.go` - Defines which HTML attributes contain URLs per tag
-
-- `css/` - CSS URL extraction using `gorilla/css` scanner
-
-**Key data flow:**
-1. `Scraper.Start()` processes the initial URL
-2. HTML is parsed and indexed by `htmlindex.Index`
-3. Asset URLs (images, CSS, JS) are downloaded immediately
-4. Page URLs (`<a>` tags) are queued for breadth-first processing
-5. URL references in HTML are rewritten to local paths before saving
-
-**Dependencies:**
-- `cornelk/gotokit` - Internal toolkit for logging, HTTP client, proxy support
-- `h2non/filetype` - MIME type detection for downloaded files
-- `gorilla/css` - CSS tokenization for URL extraction
+- chromiumoxide's default args include `--enable-automation` (sets `navigator.webdriver`)
+  → `disable_default_args()` and pass our own. Each session gets its own temp profile.
+- verify uses `proptest` directly, not `proptest-state-machine`: that crate's model
+  constructors take no arguments, so a graph loaded at runtime would need a global.
+- Next.js `_rsc` is a SHA-256 of the router headers, not a random cache-buster. Keep
+  it in the replay key.
+- Clippy denies `unwrap_used`, `expect_used`, `panic`; `unsafe_code` is forbidden.

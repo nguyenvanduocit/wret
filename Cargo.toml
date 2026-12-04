@@ -1,0 +1,28 @@
+[package]
+name = "wret"
+version = "0.1.0"
+edition = "2024"
+description = "Website Reverse Engineering Toolkit: capture any website with a real browser, replay it offline, verify the replica behaves like the recording"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chromiumoxide = { version = "0.9.1", default-features = false }
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+proptest = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+url = { version = "2", features = ["serde"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

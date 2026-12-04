@@ -1,0 +1,123 @@
+//! Page-level operations shared by capture and verify: list possible actions,
+//! perform one, observe the resulting state.
+
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use serde::Deserialize;
+
+use crate::browser::Session;
+use crate::graph::{Action, fingerprint};
+
+/// How long to wait for the page to go quiet after each action.
+#[derive(Debug, Clone, Copy)]
+pub struct Settle {
+    pub quiet: Duration,
+    pub max: Duration,
+}
+
+/// What the page shows right now.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Observation {
+    pub url: String,
+    pub title: String,
+    #[serde(skip)]
+    pub fingerprint: String,
+    text: String,
+}
+
+/// A candidate action found on the page, before scope filtering.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Candidate {
+    pub kind: String,
+    pub url: String,
+    pub selector: String,
+    pub label: String,
+}
+
+impl Candidate {
+    /// A link that leads to another document (`url` is its target).
+    pub fn is_link(&self) -> bool {
+        self.kind == "navigate"
+    }
+
+    pub fn click(self) -> Action {
+        Action::Click {
+            selector: self.selector,
+            label: self.label,
+        }
+    }
+
+    pub fn navigate(self) -> Action {
+        Action::Navigate { url: self.url }
+    }
+}
+
+const OBSERVE_JS: &str = r#"({
+  url: location.href,
+  title: document.title,
+  text: document.body ? document.body.innerText : ""
+})"#;
+
+/// Visible interactive elements with a CSS path to click them by. Links that
+/// leave the current document are `navigate` candidates and carry their target.
+const CANDIDATES_JS: &str = r#"(() => {
+  const unique = (s) => document.querySelectorAll(s).length === 1;
+  const path = (el) => {
+    const parts = [];
+    for (let e = el; e && e.nodeType === 1 && e !== document.documentElement; e = e.parentElement) {
+      if (e.id && unique('#' + CSS.escape(e.id))) { parts.unshift('#' + CSS.escape(e.id)); break; }
+      let i = 1;
+      for (let s = e.previousElementSibling; s; s = s.previousElementSibling) if (s.tagName === e.tagName) i++;
+      parts.unshift(e.tagName.toLowerCase() + ':nth-of-type(' + i + ')');
+    }
+    return parts.join(' > ');
+  };
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+  };
+  const here = location.href.split('#')[0];
+  const out = [];
+  const q = 'a[href], button, summary, [role=button], [role=tab], [role=menuitem], [role=link], input[type=button], input[type=submit], [onclick]';
+  for (const el of document.querySelectorAll(q)) {
+    if (!visible(el) || el.disabled) continue;
+    const label = (el.innerText || el.value || el.getAttribute('aria-label') || el.title || '')
+      .trim().replace(/\s+/g, ' ').slice(0, 80);
+    const href = el.tagName === 'A' ? el.href : '';
+    const target = href.split('#')[0];
+    const leaves = /^https?:/.test(href) && !(target === here && href.includes('#'));
+    out.push(leaves
+      ? { kind: 'navigate', url: target, selector: path(el), label }
+      : { kind: 'click', url: '', selector: path(el), label });
+  }
+  return out;
+})()"#;
+
+pub async fn observe(session: &Session) -> Result<Observation> {
+    let mut obs: Observation = session.eval(OBSERVE_JS).await?;
+    obs.fingerprint = fingerprint(&obs.title, &obs.text);
+    Ok(obs)
+}
+
+pub async fn candidates(session: &Session) -> Result<Vec<Candidate>> {
+    session.eval(CANDIDATES_JS).await
+}
+
+pub async fn perform(session: &Session, action: &Action, settle: Settle) -> Result<()> {
+    match action {
+        Action::Navigate { url } => session.goto(url).await?,
+        Action::Click { selector, .. } => {
+            let js = format!(
+                "(() => {{ const el = document.querySelector({}); if (!el) return false; el.click(); return true; }})()",
+                serde_json::to_string(selector)?
+            );
+            let clicked: bool = session.eval(&js).await?;
+            if !clicked {
+                bail!("element {selector:?} not found");
+            }
+        }
+    }
+    session.settle(settle.quiet, settle.max).await;
+    Ok(())
+}

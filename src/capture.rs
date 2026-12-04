@@ -1,0 +1,268 @@
+//! `wret capture`: explore a live site in CloakBrowser, record all traffic and
+//! the state graph.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use regex::Regex;
+use url::Url;
+
+use crate::archive::{Archive, ArchiveDir};
+use crate::browser::{BrowserOptions, Session};
+use crate::filter::UrlFilter;
+use crate::graph::{Action, Graph, StateId};
+use crate::probe::{self, Settle};
+
+/// Clicks skipped by default: labels that usually change data on the server.
+const DANGEROUS_LABEL: &str = r"(?i)\b(delete|remove|log ?out|sign ?out|unsubscribe|deactivate|cancel (account|subscription)|pay|purchase|buy|checkout|place order|submit|send)\b|xóa|đăng xuất|thanh toán|mua";
+
+#[derive(Debug, Clone)]
+pub struct Limits {
+    pub max_states: usize,
+    pub max_depth: usize,
+    pub max_actions: usize,
+    pub delay: Duration,
+    pub settle: Settle,
+    pub click_everything: bool,
+}
+
+pub struct Summary {
+    pub states: usize,
+    pub edges: usize,
+    pub exchanges: usize,
+    pub skipped_dangerous: usize,
+    pub unreachable: usize,
+    pub hit_state_limit: bool,
+}
+
+pub async fn run(
+    root: &Url,
+    out: &Path,
+    filter: UrlFilter,
+    browser: &BrowserOptions,
+    limits: Limits,
+) -> Result<Summary> {
+    let dir = ArchiveDir::create(out)?;
+    let mut session = Session::launch(browser).await?;
+    let recording = session.record(dir.clone()).await?;
+    let mut explorer = Explorer {
+        session: &session,
+        filter,
+        limits: limits.clone(),
+        danger: Regex::new(DANGEROUS_LABEL).context("danger regex")?,
+        graph: Graph::default(),
+        paths: Vec::new(),
+        depth: Vec::new(),
+        nav_cache: HashMap::new(),
+        clicked_links: HashSet::new(),
+        at: None,
+        skipped_dangerous: 0,
+        unreachable: 0,
+        hit_state_limit: false,
+    };
+    let explored = explorer.explore(root).await;
+    let graph = std::mem::take(&mut explorer.graph);
+    let (skipped_dangerous, unreachable, hit_state_limit) = (
+        explorer.skipped_dangerous,
+        explorer.unreachable,
+        explorer.hit_state_limit,
+    );
+    // Let the last responses land before saving.
+    session.settle(limits.settle.quiet, limits.settle.max).await;
+    let archive = Archive {
+        root_url: root.to_string(),
+        exchanges: recording.snapshot(),
+    };
+    dir.save(&archive, &graph)?;
+    session.close().await?;
+    explored?;
+    Ok(Summary {
+        states: graph.states.len(),
+        edges: graph.edges.len(),
+        exchanges: archive.exchanges.len(),
+        skipped_dangerous,
+        unreachable,
+        hit_state_limit,
+    })
+}
+
+struct Explorer<'a> {
+    session: &'a Session,
+    filter: UrlFilter,
+    limits: Limits,
+    danger: Regex,
+    graph: Graph,
+    /// Actions that reach each state from a fresh tab.
+    paths: Vec<Vec<Action>>,
+    depth: Vec<usize>,
+    /// Navigate targets already visited: URL -> state it produced.
+    nav_cache: HashMap<String, StateId>,
+    /// Link targets already followed by clicking.
+    clicked_links: HashSet<String>,
+    /// State the tab is in right now, if known.
+    at: Option<StateId>,
+    skipped_dangerous: usize,
+    unreachable: usize,
+    hit_state_limit: bool,
+}
+
+impl Explorer<'_> {
+    async fn explore(&mut self, root: &Url) -> Result<()> {
+        let start = Action::Navigate {
+            url: root.to_string(),
+        };
+        let first = self
+            .step(&start)
+            .await?
+            .context("root page is outside the capture scope")?;
+        self.paths.push(vec![start]);
+        self.depth.push(0);
+        let mut queue = VecDeque::from([first]);
+        while let Some(state) = queue.pop_front() {
+            if self.depth[state] >= self.limits.max_depth {
+                continue;
+            }
+            for action in self.actions_from(state).await? {
+                if let Some((to, true)) = self.transition(state, &action).await? {
+                    queue.push_back(to);
+                }
+                if self.hit_state_limit {
+                    return Ok(());
+                }
+                tokio::time::sleep(self.limits.delay).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// In-scope actions available in `state`: clicks first (they need the tab
+    /// in `state`), then navigations (they do not).
+    async fn actions_from(&mut self, state: StateId) -> Result<Vec<Action>> {
+        if !self.reach(state).await? {
+            return Ok(Vec::new());
+        }
+        let mut seen = HashSet::new();
+        let mut clicks = Vec::new();
+        let mut navs = Vec::new();
+        for c in probe::candidates(self.session).await? {
+            if !self.limits.click_everything && self.danger.is_match(&c.label) {
+                self.skipped_dangerous += 1;
+                continue;
+            }
+            if !c.is_link() {
+                let action = c.click();
+                if seen.insert(action.clone()) {
+                    clicks.push(action);
+                }
+                continue;
+            }
+            if !Url::parse(&c.url).is_ok_and(|u| self.filter.allows(&u)) {
+                continue;
+            }
+            // Click each link target once, as a user would: single-page apps
+            // (Next.js <Link>, React Router) navigate client-side and fetch
+            // data a full page load never requests. Elsewhere the link is
+            // followed by loading its URL, which the navigation cache answers.
+            if self.clicked_links.insert(c.url.clone()) {
+                clicks.push(c.click());
+            } else {
+                let action = c.navigate();
+                if seen.insert(action.clone()) {
+                    navs.push(action);
+                }
+            }
+        }
+        clicks.extend(navs);
+        clicks.truncate(self.limits.max_actions);
+        Ok(clicks)
+    }
+
+    /// Performs `action` from `from` and records the edge. Returns the target
+    /// state and whether it is new; `None` when the result is out of scope.
+    async fn transition(
+        &mut self,
+        from: StateId,
+        action: &Action,
+    ) -> Result<Option<(StateId, bool)>> {
+        if let Action::Navigate { url } = action {
+            if let Some(&to) = self.nav_cache.get(url) {
+                self.graph.add_edge(from, action.clone(), to);
+                return Ok(Some((to, false)));
+            }
+        } else if self.at != Some(from) && !self.reach(from).await? {
+            return Ok(None);
+        }
+        let before = self.graph.states.len();
+        let Some(to) = self.step(action).await? else {
+            return Ok(None);
+        };
+        let new = self.graph.states.len() > before;
+        if new {
+            let mut path = match action {
+                Action::Navigate { .. } => Vec::new(),
+                Action::Click { .. } => self.paths[from].clone(),
+            };
+            path.push(action.clone());
+            self.paths.push(path);
+            self.depth.push(self.depth[from] + 1);
+        }
+        if let Action::Navigate { url } = action {
+            self.nav_cache.insert(url.clone(), to);
+        }
+        self.graph.add_edge(from, action.clone(), to);
+        Ok(Some((to, new)))
+    }
+
+    /// Performs one action and interns the resulting state.
+    async fn step(&mut self, action: &Action) -> Result<Option<StateId>> {
+        self.at = None;
+        if let Err(e) = probe::perform(self.session, action, self.limits.settle).await {
+            eprintln!("skip {action:?}: {e:#}");
+            return Ok(None);
+        }
+        let obs = probe::observe(self.session).await?;
+        if !Url::parse(&obs.url).is_ok_and(|u| self.filter.allows(&u)) {
+            return Ok(None);
+        }
+        if self.graph.states.len() >= self.limits.max_states
+            && self.graph.find(&obs.url, &obs.fingerprint).is_none()
+        {
+            self.hit_state_limit = true;
+            return Ok(None);
+        }
+        let (id, new) = self.graph.intern(&obs.url, &obs.title, &obs.fingerprint);
+        if new {
+            eprintln!("state {id}: {} — {}", obs.url, obs.title);
+        }
+        self.at = Some(id);
+        Ok(Some(id))
+    }
+
+    /// Replays the path to `state` from a fresh load. False when the page no
+    /// longer lands there (non-deterministic UI); the state is then not expanded.
+    async fn reach(&mut self, state: StateId) -> Result<bool> {
+        if self.at == Some(state) {
+            return Ok(true);
+        }
+        self.at = None;
+        for action in self.paths[state].clone() {
+            if probe::perform(self.session, &action, self.limits.settle)
+                .await
+                .is_err()
+            {
+                self.unreachable += 1;
+                return Ok(false);
+            }
+        }
+        let obs = probe::observe(self.session).await?;
+        let target = &self.graph.states[state];
+        if obs.fingerprint != target.fingerprint {
+            self.unreachable += 1;
+            return Ok(false);
+        }
+        self.at = Some(state);
+        Ok(true)
+    }
+}

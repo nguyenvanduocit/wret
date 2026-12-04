@@ -1,8 +1,21 @@
-# Changelog for goscrape
+# Changelog
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [Unreleased] — wret
+
+The project becomes wret, a Website Reverse Engineering Toolkit written in Rust.
+The goscrape Go code is removed; its last version is commit 42546e9.
+
+Added:
+
+* `wret capture`: explores a site in CloakBrowser (links, buttons, tabs, client-side routes), records every request/response and a UI state graph
+* `wret browse`: offline replica in a browser window, every request answered from the archive
+* `wret verify`: property-based check (proptest) that random walks through the recorded graph replay identically offline, shrinking failures to the minimal walk
+* `wret apis`: XHR/fetch endpoints seen during capture
+* Next.js App Router replay: RSC payloads told apart from HTML by request headers, `_rsc` kept as part of the key
+
+## goscrape (Go) — last changes before wret
 
 Added:
 

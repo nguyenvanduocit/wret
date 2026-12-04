@@ -1,230 +1,117 @@
-# goscrape - create offline browsable copies of websites
+# wret — Website Reverse Engineering Toolkit
 
-[![Build status](https://github.com/cornelk/goscrape/actions/workflows/go.yaml/badge.svg?branch=main)](https://github.com/cornelk/goscrape/actions)
-[![go.dev reference](https://img.shields.io/badge/go.dev-reference-007d9c?logo=go&logoColor=white&style=flat-square)](https://pkg.go.dev/github.com/cornelk/goscrape)
-[![Go Report Card](https://goreportcard.com/badge/github.com/cornelk/goscrape)](https://goreportcard.com/report/github.com/cornelk/goscrape)
-[![codecov](https://codecov.io/gh/cornelk/goscrape/branch/main/graph/badge.svg?token=NS5UY28V3A)](https://codecov.io/gh/cornelk/goscrape)
+Turn any website, including JavaScript-heavy web apps, into an offline replica
+that behaves like the original, and prove that it does.
 
-A web scraper written in Go. Download a website for offline reading or archival,
-or convert pages to Markdown for note-taking and LLM workflows.
+wret drives a real browser (CloakBrowser, a stealth Chromium build from the
+`cloakbrowser` npm package) through the Chrome DevTools Protocol:
 
-## Features
+1. **capture**: explores the site the way a user would (following links,
+   clicking buttons, tabs and menus), records every request and response
+   (HTML, JS, CSS, fonts, images, XHR/fetch API calls), and builds a graph
+   of the UI states it reached and the actions between them.
+2. **browse**: opens the replica in a browser window. Every request is answered
+   from the archive and nothing reaches the network. URLs stay the originals,
+   so single-page apps, client-side routing and absolute API URLs work unchanged.
+3. **verify**: property-based testing with [proptest](https://proptest-rs.github.io/proptest/).
+   It generates random walks through the recorded state graph, replays each
+   walk against the archive, and checks that every step lands on the recorded
+   state (same URL, same page content) with every document, script, stylesheet
+   and API call answered. A failure shrinks to the shortest walk that reproduces it.
+4. **apis**: lists the API endpoints the site called.
 
-* Parallel crawler with a unified task queue and per-host rate limiting
-* Three throughput presets (`polite`, `balanced`, `aggressive`) — sane defaults out of the box
-* Optional interactive TUI dashboard showing discovery tree, in-flight assets, and live counters
-* Markdown export mode — convert HTML pages to `.md` with YAML frontmatter
-* Next.js apps stay interactive offline: detected automatically, served with client-side navigation by `--serve`
-* `robots.txt` support, default deny list for auth/admin pages, regex include/exclude filters
-* Resumable crawls via `--skip-existing` (skips files already on disk)
-* JPEG and PNG re-encoding to reduce disk usage
-* HTTP, HTTPS, and SOCKS5 proxies (with auth)
-* HTTP basic auth, cookies (load + save), custom headers and user agent
-* External-asset CDN allow-list (`--allow-cdn`) for sites that load fonts/images from third-party hosts
-* Failed-URL error log (`--error-log`) for retry and audit
-* Local HTTP server (`--serve`) to browse the downloaded copy
-* SSRF guard: blocks requests to loopback / private / link-local / reserved IP ranges for non-target hosts
+The replica is **replay-only**: it serves what was recorded. A request that was
+never seen during capture is reported as missing, not invented.
 
-## Limitations
-
-* Console only, no GUI version
-* `--skip-existing` does not re-parse cached pages, so newly discovered links inside skipped pages are not followed
-* A mirrored Next.js app runs only through `--serve`, and server-side behavior (server actions, API routes, form posts) does not work offline
-
-## Installation
-
-Two options:
-
-1. Download a binary from [Releases](https://github.com/cornelk/goscrape/releases)
-2. Build from source (requires recent [Go](https://go.dev/)):
+## Install
 
 ```
-go install github.com/cornelk/goscrape@latest
+npx cloakbrowser install      # the browser, into ~/.cloakbrowser
+cargo install --path .        # the wret binary
 ```
+
+Any Chromium works with `--browser /path/to/chrome`, but sites with bot
+detection need CloakBrowser.
 
 ## Usage
 
-Scrape one or more sites:
-
 ```
-goscrape https://example.com
-goscrape https://site-a.com https://site-b.com
-```
+# Explore and record (headless; add --headed to watch)
+wret capture https://app.example.com/ -o archive
 
-Serve a previously downloaded directory:
+# What did the site call?
+wret apis archive
 
-```
-goscrape --serve example.com
-```
+# Offline replica in a browser window
+wret browse archive
 
-Convert pages to Markdown instead of HTML:
-
-```
-goscrape --markdown https://example.com
+# Prove the replica behaves like the recording
+wret verify archive --cases 32
 ```
 
-Run with the interactive TUI dashboard:
+`verify` output:
 
 ```
-goscrape --tui https://example.com
+coverage: 11/11 transitions, 4/4 states
+PASS: 32 walks replayed identically
 ```
 
-Resume an interrupted crawl (skip files already on disk):
+or, for a broken replica:
 
 ```
-goscrape --skip-existing https://example.com
+FAIL: step 1 Click { selector: "#more", label: "Load more" }: page content differs from recorded state 2
+minimal failing walk from the root:
+  1. Click { selector: "#more", label: "Load more" }
 ```
 
-Run with a higher-throughput profile and respect `robots.txt`:
+Exit codes: `0` pass, `1` verification failed, `2` error.
+
+### Logged-in sites
 
 ```
-goscrape --profile balanced --respect-robots https://example.com
+wret capture https://app.example.com/ --headed --profile-dir ./profile   # log in, then let it explore
 ```
 
-## Throughput profiles
+The profile keeps cookies between runs. Pass the same `--profile-dir` to later runs.
 
-`--profile` picks defaults for concurrency, rate limiting, and inter-request delay.
-Any value explicitly set on the command line overrides the profile.
+### Capture options
 
-| Profile      | Concurrency | Requests/sec/host | Delay  |
-|--------------|-------------|--------------------|--------|
-| `polite` (default) | 2     | 1                  | 250 ms |
-| `balanced`   | 6           | 4                  | 0      |
-| `aggressive` | 16          | unlimited          | 0      |
+| Flag | Default | Meaning |
+|---|---|---|
+| `-n, --include <regex>` | | only explore pages matching |
+| `-x, --exclude <regex>` | | never explore pages matching |
+| `--no-default-excludes` | | also explore login/logout/signup/wp-admin/MediaWiki `Special:` pages |
+| `--max-states` | 50 | stop after this many distinct UI states |
+| `-d, --depth` | 5 | maximum actions from the start page |
+| `--max-actions` | 30 | actions tried per state |
+| `--delay` | 250 | ms between actions |
+| `--click-everything` | off | also click delete/logout/pay/submit/... labels |
+| `--quiet-ms` / `--settle-max-ms` | 500 / 10000 | when a page counts as settled after an action |
+| `-p, --proxy`, `-a, --user-agent`, `-H, --header` | | network identity |
 
-Tune individual parameters:
+## How it works
 
-```
-goscrape --concurrency 8 --rate-limit 5 --delay 100 https://example.com
-```
+- **Exploration.** Each UI state is identified by its URL plus a fingerprint of
+  its title and visible text, with numbers masked so clocks and counters don't
+  split states. From each state the explorer clicks interactive elements and
+  follows same-origin links. Each link target is clicked once as a real user
+  would (so client-side routers such as Next.js `<Link>` fetch their data) and
+  is then reused through a navigation cache.
+- **Recording.** Responses are captured at the browser's network layer
+  (`Fetch` domain, response stage), so content that JavaScript requests at runtime
+  is captured too. The cache and service workers are disabled during capture.
+- **Replay.** Requests match on method, URL (fragment dropped, query sorted),
+  representation variant and request body. When only the body differs
+  (timestamps, nonces) the first recording is served and counted.
+- **Next.js App Router.** RSC payloads are told apart from the page HTML by the
+  `RSC` / `Next-Router-Prefetch` headers. The `_rsc` query value stays part of
+  the key because it is a hash of the router headers and names the exact payload.
 
-## Options
+## Limitations
 
-```
-  --include INCLUDE, -n INCLUDE
-                         only include URLs matching a Perl-compatible regex (repeatable)
-  --exclude EXCLUDE, -x EXCLUDE
-                         exclude URLs matching a Perl-compatible regex (repeatable)
-  --no-default-excludes  disable the built-in deny list for auth/special pages
-                         (login, signup, MediaWiki Special:*, wp-admin, etc.)
-  --output OUTPUT, -o OUTPUT
-                         output directory to write files to
-  --depth DEPTH, -d DEPTH
-                         download depth, 0 for unlimited [default: 10]
-  --imagequality N, -i N
-                         JPEG/PNG quality (1-100), 0 to disable re-encoding
-  --timeout T, -t T      per-request time limit in seconds
-  --markdown, -m         convert HTML pages to Markdown (.md) with frontmatter
-  --tui                  interactive TUI dashboard (silences logs and progress bar)
-  --skip-existing        skip download if the target file already exists on disk
-  --concurrency N, -j N  number of concurrent asset downloads (0 = use profile)
-  --rate-limit R         max requests per second per host (0 = use profile)
-  --delay MS             milliseconds delay between requests (0 = use profile)
-  --profile P            polite (default) | balanced | aggressive
-  --respect-robots       honor robots.txt rules for the target domain
-  --skip-403             silently skip asset URLs that return 403 Forbidden
-  --no-progress          disable the progress bar
-  --error-log FILE       append failed URLs to FILE (tab-separated: time, URL, error)
-  --include-external, -e download resources from external domains
-  --allow-cdn HOST       allow external assets from specific hosts (repeatable)
-  --serve DIR, -s DIR    serve DIR as a local website
-  --serverport PORT, -r PORT
-                         port for --serve [default: 8080]
-  --cookiefile FILE, -c FILE
-                         load cookies from FILE
-  --savecookiefile FILE  write cookies to FILE after the run
-  --header H, -h H       extra HTTP header (repeatable), e.g. "X-Token: abc"
-  --proxy URL, -p URL    proxy URL (HTTP / HTTPS / SOCKS5 with optional user:password)
-  --user U[:PASS], -u U  HTTP basic-auth credentials
-  --useragent S, -a S    custom User-Agent string
-  --verbose, -v          verbose output
-  --help                 show this help and exit
-  --version              show version and exit
-```
-
-## Cookies
-
-Pass cookies via `--cookiefile` pointing at a JSON file in this format:
-
-```json
-[{"name":"user","value":"123"},{"name":"session","value":"sid"}]
-```
-
-Use `--savecookiefile` to persist any cookies set during the scrape.
-
-## Proxy configuration
-
-`--proxy` accepts HTTP, HTTPS, and SOCKS5 URLs with optional credentials:
-
-```
-# HTTP proxy
-goscrape --proxy http://proxy.example.com:8080 https://example.com
-
-# HTTPS proxy with auth
-goscrape --proxy https://user:pass@proxy.example.com:8443 https://example.com
-
-# SOCKS5 with auth
-goscrape --proxy socks5://user:pass@proxy.example.com:1080 https://example.com
-```
-
-DNS resolution happens through the configured proxy where the protocol supports it,
-and the SSRF guard still blocks resolved IPs in private / loopback / reserved ranges
-for hosts other than the explicit scrape target.
-
-## Markdown mode
-
-`--markdown` converts each downloaded HTML page to Markdown with YAML frontmatter:
-
-```markdown
----
-title: "Page title from <title> tag"
-url: "https://example.com/page"
-scraped_at: "2026-05-18T12:34:56Z"
----
-
-# Page content rendered as Markdown
-```
-
-In Markdown mode CSS and JS are skipped (images, fonts, media still download) and
-dynamic-page suffixes such as `.php` / `.aspx` are rewritten to `.md` so the saved
-filename matches the content.
-
-## Next.js apps
-
-When the start page is a Next.js app (it loads `/_next/static/` and carries
-`self.__next_f` or `__NEXT_DATA__`), goscrape mirrors it so the client runtime
-still runs offline:
-
-* Page HTML and JS bundles are saved unmodified. The Turbopack/webpack runtime
-  registers chunks by their root-absolute `/_next/...` URLs and the router
-  matches `/leads`, not `leads.html`, so rewriting them would stop hydration.
-* Each App Router page's React Server Components payload is saved next to it
-  (`leads.html` + `leads.rsc`) so client-side navigation works.
-* `/_next/static/` files referenced from RSC payloads and lazily loaded chunks
-  are downloaded; `/_next/image?url=...` downloads the original image.
-
-Browse the result with `--serve`, which serves the mirror from the site root:
-
-```
-goscrape https://app.example.com
-goscrape --serve app.example.com
-```
-
-`--serve` maps clean URLs (`/leads` → `leads.html`), answers `RSC: 1`
-requests with the saved `.rsc` payload, answers segment prefetches with
-`204 No Content`, and serves `/_next/image` from the original image. Opening the
-HTML files directly from disk does not work for a Next.js mirror. `--markdown`
-keeps the regular mode.
-
-## TUI dashboard
-
-`--tui` renders an interactive Bubbletea dashboard showing:
-
-* Active discovery path (root → current page) with ancestor lineage
-* In-flight assets sorted by elapsed time
-* Recently completed pages with status icons and duration
-* Live page/asset/skipped counters and queue depth
-* Per-event log of failures and skips
-
-Press `q`, `Esc`, or `Ctrl+C` to quit. The dashboard owns the screen, so logs are
-suppressed and `--error-log` is the recommended way to capture failures during a TUI run.
+- Replay-only: actions that were never explored, or server state that changes
+  (a cart after adding an item), work only as far as the recording goes.
+- WebSockets and server-sent event streams are not recorded.
+- Requests from popups and new tabs are not intercepted, and forms are not filled in.
+- Destructive-looking clicks are skipped unless `--click-everything` is set.
+  Capture only sites you are allowed to copy.

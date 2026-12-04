@@ -1,0 +1,165 @@
+//! The behaviour model of a site: UI states reached during capture and the
+//! user actions that move between them. Pure data and pure functions only.
+
+use serde::{Deserialize, Serialize};
+
+use crate::archive::{normalize_url, sha256_hex};
+
+pub type StateId = usize;
+
+/// A user action the explorer performed and the verifier repeats.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Action {
+    /// Load a URL in the tab (a link the user would follow).
+    Navigate { url: String },
+    /// Click the element found by `selector` (`label` is its visible text, for humans).
+    Click { selector: String, label: String },
+}
+
+/// One observed UI state: a URL plus what the page showed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    pub id: StateId,
+    pub url: String,
+    pub title: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Edge {
+    pub from: StateId,
+    pub action: Action,
+    pub to: StateId,
+}
+
+/// States and transitions. State 0 is the root page.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Graph {
+    pub states: Vec<State>,
+    pub edges: Vec<Edge>,
+}
+
+impl Graph {
+    /// Returns the id of the state with this URL and fingerprint, adding it if new.
+    /// The second value is true when the state was added.
+    pub fn intern(&mut self, url: &str, title: &str, fingerprint: &str) -> (StateId, bool) {
+        if let Some(id) = self.find(url, fingerprint) {
+            return (id, false);
+        }
+        let id = self.states.len();
+        self.states.push(State {
+            id,
+            url: normalize_url(url),
+            title: title.to_string(),
+            fingerprint: fingerprint.to_string(),
+        });
+        (id, true)
+    }
+
+    pub fn find(&self, url: &str, fingerprint: &str) -> Option<StateId> {
+        let url = normalize_url(url);
+        self.states
+            .iter()
+            .find(|s| s.url == url && s.fingerprint == fingerprint)
+            .map(|s| s.id)
+    }
+
+    pub fn add_edge(&mut self, from: StateId, action: Action, to: StateId) {
+        let edge = Edge { from, action, to };
+        if !self.edges.contains(&edge) {
+            self.edges.push(edge);
+        }
+    }
+
+    /// Indices into `edges` of the transitions leaving `from`, in recording order.
+    pub fn outgoing(&self, from: StateId) -> Vec<usize> {
+        (0..self.edges.len())
+            .filter(|&i| self.edges[i].from == from)
+            .collect()
+    }
+
+    /// Turns raw picks into a walk from the root: pick `p` selects outgoing edge
+    /// `p % n`. The walk stops early at a state with no outgoing edges.
+    pub fn walk(&self, picks: &[usize]) -> Vec<usize> {
+        let mut at = 0;
+        let mut path = Vec::new();
+        for &p in picks {
+            let out = self.outgoing(at);
+            let Some(&edge) = out.get(p % out.len().max(1)) else {
+                break;
+            };
+            path.push(edge);
+            at = self.edges[edge].to;
+        }
+        path
+    }
+}
+
+/// Identity of what a page shows. Whitespace is collapsed and each number becomes `#`
+/// so clocks, counters and relative dates do not split one state into many.
+pub fn fingerprint(title: &str, text: &str) -> String {
+    let normalize = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut in_number = false;
+        for c in s.split_whitespace().collect::<Vec<_>>().join(" ").chars() {
+            let digit = c.is_ascii_digit();
+            if !digit {
+                out.push(c);
+            } else if !in_number {
+                out.push('#');
+            }
+            in_number = digit;
+        }
+        out
+    };
+    let joined = format!("{}\n{}", normalize(title), normalize(text));
+    sha256_hex(joined.as_bytes())[..16].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nav(u: &str) -> Action {
+        Action::Navigate { url: u.into() }
+    }
+
+    #[test]
+    fn fingerprint_ignores_whitespace_and_digits() {
+        assert_eq!(
+            fingerprint("Home", "Updated  3 min ago\n"),
+            fingerprint("Home", "Updated 12 min ago")
+        );
+        assert_ne!(
+            fingerprint("Home", "Cart empty"),
+            fingerprint("Home", "Cart has items")
+        );
+    }
+
+    #[test]
+    fn intern_dedupes_by_url_and_fingerprint() {
+        let mut g = Graph::default();
+        assert_eq!(g.intern("https://a.com/#x", "t", "f1"), (0, true));
+        assert_eq!(g.intern("https://a.com/", "t", "f1"), (0, false));
+        assert_eq!(g.intern("https://a.com/", "t", "f2"), (1, true));
+    }
+
+    #[test]
+    fn walk_follows_picks_and_stops_at_dead_ends() {
+        let mut g = Graph::default();
+        for u in ["https://a.com/", "https://a.com/b", "https://a.com/c"] {
+            g.intern(u, "", "");
+        }
+        g.add_edge(0, nav("https://a.com/b"), 1);
+        g.add_edge(0, nav("https://a.com/c"), 2);
+        g.add_edge(1, nav("https://a.com/"), 0);
+        assert_eq!(g.walk(&[1]), vec![1]);
+        assert_eq!(
+            g.walk(&[0, 0, 3]),
+            vec![0, 2, 1],
+            "picks wrap modulo out-degree"
+        );
+        assert_eq!(g.walk(&[1, 0, 0]), vec![1], "state 2 is a dead end");
+    }
+}

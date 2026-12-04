@@ -1,20 +1,16 @@
-*.db
-*.dmp
-*.exe
-*.iml
-*.local
-*.out
-*.prof
-*.test
+# Rust build output
+/target/
+
+# wret archives captured during local runs
+/archive/
+
 .DS_Store
 .fleet
 .idea
 .vscode
+*.iml
+*.local
 /*.log
-
-.testCoverage
-dist/
-goscrape
 tmp/
 
 # Claude Code local state (per-user, do not commit)
