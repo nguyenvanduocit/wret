@@ -19,6 +19,8 @@ wret drives a real browser (CloakBrowser, a stealth Chromium build from the
    state (same URL, same page content) with every document, script, stylesheet
    and API call answered. A failure shrinks to the shortest walk that reproduces it.
 4. **apis**: lists the API endpoints the site called.
+5. **serve**: runs the replica as an HTTP(S) proxy, so any browser, on this
+   machine or another one, can open it.
 
 The replica is **replay-only**: it serves what was recorded. A request that was
 never seen during capture is reported as missing, not invented.
@@ -65,6 +67,27 @@ minimal failing walk from the root:
 ```
 
 Exit codes: `0` pass, `1` verification failed, `2` error.
+
+### Any browser: `wret serve`
+
+```
+wret serve archive --port 8899 [--bind 0.0.0.0]
+```
+
+`serve` is an HTTP forward proxy that answers every request from the archive,
+with the same matching rules as `browse`. HTTPS is intercepted with certificates
+signed by a CA that is created on the first run and stored in the archive
+(`ca.pem`, `ca.key.pem`). At startup it prints a ready-to-paste Chromium command line:
+
+```
+chromium --user-data-dir=$(mktemp -d) --proxy-server=http://127.0.0.1:8899 \
+  --proxy-bypass-list='<-loopback>' --ignore-certificate-errors-spki-list=<CA SPKI hash> https://app.example.com/
+```
+
+For other browsers, set the HTTP and HTTPS proxy to the printed address and trust
+`ca.pem` as a certificate authority. Each request is logged. A request that was not
+recorded gets `404` with header `x-wret: not-recorded` and a `MISS` line in the log.
+Keep `ca.key.pem` private: a browser that trusts `ca.pem` accepts any certificate it signs.
 
 ### Logged-in sites
 

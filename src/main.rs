@@ -4,6 +4,7 @@
 //! browse  → open the offline replica (all traffic answered from the archive)
 //! verify  → property-based check that the replica behaves like the recording
 //! apis    → list the API endpoints the site called
+//! serve   → the offline replica as an HTTP(S) proxy for any browser
 
 mod archive;
 mod browser;
@@ -11,8 +12,10 @@ mod capture;
 mod filter;
 mod graph;
 mod probe;
+mod serve;
 mod verify;
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -50,6 +53,16 @@ enum Command {
     Verify(VerifyArgs),
     /// List the API endpoints (XHR/fetch) recorded in an archive
     Apis { archive: PathBuf },
+    /// Serve the offline replica as an HTTP(S) proxy, usable from any browser
+    Serve {
+        archive: PathBuf,
+        /// Port to listen on
+        #[arg(long, default_value_t = 8899)]
+        port: u16,
+        /// Address to listen on
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: IpAddr,
+    },
 }
 
 #[derive(Args)]
@@ -184,6 +197,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Browse { archive, browser } => browse(&archive, &browser.options()?).await,
         Command::Verify(args) => verify(args).await,
         Command::Apis { archive } => apis(&archive),
+        Command::Serve {
+            archive,
+            port,
+            bind,
+        } => {
+            serve::run(&archive, std::net::SocketAddr::new(bind, port)).await?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 

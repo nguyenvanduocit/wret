@@ -37,7 +37,8 @@ Functional core (pure, unit-tested) vs imperative shell (browser I/O):
 | `src/probe.rs` | shell: JS run in the page (list candidates, click, observe) |
 | `src/capture.rs` | breadth-first exploration that builds the state graph |
 | `src/verify.rs` | proptest property over random walks; coverage report |
-| `src/main.rs` | clap CLI: `capture`, `browse`, `verify`, `apis` |
+| `src/serve.rs` | `wret serve`: HTTP forward proxy with TLS interception (per-archive CA, per-host leaf certs); pure core `Replica::answer`, `response_headers`, `target_url` |
+| `src/main.rs` | clap CLI: `capture`, `browse`, `verify`, `apis`, `serve` |
 
 Decisions to keep:
 
