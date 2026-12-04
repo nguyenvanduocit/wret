@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+Added:
+
+* Next.js apps are detected automatically and mirrored so they hydrate and navigate offline: original URLs kept, RSC payloads saved per page, lazily loaded chunks and `/_next/image` sources downloaded
+* `--serve` maps clean page URLs to their `.html` file and answers Next.js RSC, segment-prefetch and `/_next/image` requests
+
 ## [v0.5.0] - 2026-05-25
 
 Added:

@@ -14,6 +14,7 @@ or convert pages to Markdown for note-taking and LLM workflows.
 * Three throughput presets (`polite`, `balanced`, `aggressive`) — sane defaults out of the box
 * Optional interactive TUI dashboard showing discovery tree, in-flight assets, and live counters
 * Markdown export mode — convert HTML pages to `.md` with YAML frontmatter
+* Next.js apps stay interactive offline: detected automatically, served with client-side navigation by `--serve`
 * `robots.txt` support, default deny list for auth/admin pages, regex include/exclude filters
 * Resumable crawls via `--skip-existing` (skips files already on disk)
 * JPEG and PNG re-encoding to reduce disk usage
@@ -28,6 +29,7 @@ or convert pages to Markdown for note-taking and LLM workflows.
 
 * Console only, no GUI version
 * `--skip-existing` does not re-parse cached pages, so newly discovered links inside skipped pages are not followed
+* A mirrored Next.js app runs only through `--serve`, and server-side behavior (server actions, API routes, form posts) does not work offline
 
 ## Installation
 
@@ -186,6 +188,33 @@ scraped_at: "2026-05-18T12:34:56Z"
 In Markdown mode CSS and JS are skipped (images, fonts, media still download) and
 dynamic-page suffixes such as `.php` / `.aspx` are rewritten to `.md` so the saved
 filename matches the content.
+
+## Next.js apps
+
+When the start page is a Next.js app (it loads `/_next/static/` and carries
+`self.__next_f` or `__NEXT_DATA__`), goscrape mirrors it so the client runtime
+still runs offline:
+
+* Page HTML and JS bundles are saved unmodified. The Turbopack/webpack runtime
+  registers chunks by their root-absolute `/_next/...` URLs and the router
+  matches `/leads`, not `leads.html`, so rewriting them would stop hydration.
+* Each App Router page's React Server Components payload is saved next to it
+  (`leads.html` + `leads.rsc`) so client-side navigation works.
+* `/_next/static/` files referenced from RSC payloads and lazily loaded chunks
+  are downloaded; `/_next/image?url=...` downloads the original image.
+
+Browse the result with `--serve`, which serves the mirror from the site root:
+
+```
+goscrape https://app.example.com
+goscrape --serve app.example.com
+```
+
+`--serve` maps clean URLs (`/leads` → `leads.html`), answers `RSC: 1`
+requests with the saved `.rsc` payload, answers segment prefetches with
+`204 No Content`, and serves `/_next/image` from the original image. Opening the
+HTML files directly from disk does not work for a Next.js mirror. `--markdown`
+keeps the regular mode.
 
 ## TUI dashboard
 

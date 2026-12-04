@@ -39,7 +39,8 @@ goscrape is a website scraper that downloads websites for offline browsing.
   - `html.go` - HTML processing and URL reference fixing
   - `url.go` - URL validation, normalization, and include/exclude filtering via regex
   - `images.go` - JPEG/PNG quality reduction for disk space savings
-  - `server.go` - Local HTTP server for browsing downloaded content
+  - `server.go` - Local HTTP server for browsing downloaded content; maps clean URLs and Next.js RSC requests onto mirror files
+  - `nextjs.go` - Next.js app detection and mirroring (raw HTML, RSC payloads, `/_next/static/` discovery)
 
 - `htmlindex/` - HTML document indexing
   - Parses HTML and indexes all URLs by tag type (a, img, link, script, etc.)

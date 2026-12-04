@@ -74,6 +74,13 @@ func (s *Scraper) submitReferences(index *htmlindex.Index) {
 // don't waste queue slots or worker dispatches.
 func (s *Scraper) submitAsset(u *url.URL, processor assetProcessor) {
 	u.Fragment = ""
+	// The mirror has no image optimizer: fetch the original image, which
+	// --serve returns for /_next/image requests.
+	if s.nextApp.Load() {
+		if src, ok := nextImageSource(u); ok {
+			u = src
+		}
+	}
 	if !s.shouldURLBeDownloaded(u, 0, true) {
 		return
 	}
@@ -366,6 +373,13 @@ func (s *Scraper) jsProcessor(baseURL *url.URL, data []byte) []byte {
 	discovered = append(discovered, s.extractJSPatternURLs(baseURL, jsData, urls, skipExternal)...)
 	s.enqueueAssets(discovered)
 
+	// A Next.js mirror is served from the site root, so root-relative strings
+	// in its bundles already resolve. Rewriting them to file-relative paths
+	// would break them, as the browser resolves them against the page.
+	if s.nextApp.Load() {
+		return data
+	}
+
 	markJSMainBaseRewrites(jsData, urls, s.URL.Host)
 
 	jsData = s.applyJSReplacements(jsData, urls)
@@ -455,9 +469,13 @@ func (s *Scraper) applyJSReplacements(jsData string, urls map[string]string) str
 func (s *Scraper) enqueueAssets(urls []*url.URL) {
 	for _, u := range urls {
 		var proc assetProcessor
-		if strings.ToLower(path.Ext(u.Path)) == ".css" {
+		switch ext := strings.ToLower(path.Ext(u.Path)); {
+		case ext == ".css":
 			proc = s.cssProcessor
-		} else {
+		case ext == ".js" && s.nextApp.Load():
+			// Next.js chunks reference further chunks loaded on demand.
+			proc = s.jsProcessor
+		default:
 			proc = s.checkImageForRecode
 		}
 		s.submitAsset(u, proc)

@@ -100,7 +100,7 @@ func TestRetryOnTimeoutThenSuccess(t *testing.T) {
 	s := newRetryScraper(t, rt)
 
 	u, _ := url.Parse("https://example.org/x")
-	got, err := s.requestWithRetry(context.Background(), u)
+	got, err := s.requestWithRetry(context.Background(), u, nil)
 	defer closeRespBody(t, got)
 	require.NoError(t, err)
 	require.NotNil(t, got)
@@ -122,7 +122,7 @@ func TestRetryExhaustedWrapsLastError(t *testing.T) {
 	s := newRetryScraper(t, rt)
 
 	u, _ := url.Parse("https://example.org/x")
-	resp, err := s.requestWithRetry(context.Background(), u)
+	resp, err := s.requestWithRetry(context.Background(), u, nil)
 	defer closeRespBody(t, resp)
 	require.ErrorIs(t, err, errExhaustedRetries)
 	require.ErrorIs(t, err, syscall.ECONNRESET, "last underlying network error must be in chain")
@@ -144,7 +144,7 @@ func TestNoRetryOnContextCanceled(t *testing.T) {
 	s := newRetryScraper(t, rt)
 
 	u, _ := url.Parse("https://example.org/x")
-	resp, err := s.requestWithRetry(ctx, u)
+	resp, err := s.requestWithRetry(ctx, u, nil)
 	defer closeRespBody(t, resp)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, errExhaustedRetries, "context cancel must not be retried")
@@ -163,7 +163,7 @@ func TestNoRetryOnSSRFBlock(t *testing.T) {
 	s := newRetryScraper(t, rt)
 
 	u, _ := url.Parse("https://example.org/x")
-	resp, err := s.requestWithRetry(context.Background(), u)
+	resp, err := s.requestWithRetry(context.Background(), u, nil)
 	defer closeRespBody(t, resp)
 	require.ErrorIs(t, err, ErrBlockedPrivateAddress)
 	require.NotErrorIs(t, err, errExhaustedRetries)
@@ -180,7 +180,7 @@ func TestNoRetryOnDNSNotFound(t *testing.T) {
 	s := newRetryScraper(t, rt)
 
 	u, _ := url.Parse("https://no.such.host/x")
-	resp, err := s.requestWithRetry(context.Background(), u)
+	resp, err := s.requestWithRetry(context.Background(), u, nil)
 	defer closeRespBody(t, resp)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, errExhaustedRetries, "NXDOMAIN must not retry")
@@ -197,7 +197,7 @@ func TestRetryOnDNSTimeout(t *testing.T) {
 	s := newRetryScraper(t, rt)
 
 	u, _ := url.Parse("https://slow.host/x")
-	resp, err := s.requestWithRetry(context.Background(), u)
+	resp, err := s.requestWithRetry(context.Background(), u, nil)
 	defer closeRespBody(t, resp)
 	require.ErrorIs(t, err, errExhaustedRetries)
 	assert.Equal(t, int64(3), rt.calls.Load(), "DNS timeout must be retried")
@@ -237,7 +237,7 @@ func TestRetryOnClientTimeoutWithLiveCtx(t *testing.T) {
 	s := newRetryScraper(t, rt)
 
 	u, _ := url.Parse("https://example.org/x")
-	got, err := s.requestWithRetry(context.Background(), u)
+	got, err := s.requestWithRetry(context.Background(), u, nil)
 	defer closeRespBody(t, got)
 	require.NoError(t, err, "client timeout with live caller ctx must be retried")
 	assert.Equal(t, int64(3), rt.calls.Load())

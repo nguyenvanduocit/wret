@@ -106,6 +106,7 @@ type Config struct {
 type (
 	httpDownloader     func(ctx context.Context, u *url.URL) ([]byte, *url.URL, error)
 	httpStreamer       func(ctx context.Context, u *url.URL, filePath string) (*url.URL, error)
+	rscDownloader      func(ctx context.Context, u *url.URL) ([]byte, error)
 	dirCreator         func(path string) error
 	fileExistenceCheck func(filePath string) bool
 	fileWriter         func(filePath string, data []byte) error
@@ -180,6 +181,12 @@ type Scraper struct {
 	fileWriter         fileWriter
 	httpDownloader     httpDownloader
 	httpStreamer       httpStreamer
+	rscDownloader      rscDownloader
+
+	// nextApp is set when the start page is a Next.js app. The mirror then
+	// keeps page HTML and bundles unmodified and saves each page's RSC
+	// payload; see nextjs.go.
+	nextApp atomic.Bool
 
 	// Rate limiting (per-host)
 	hostLimiter *hostLimiter
@@ -356,6 +363,7 @@ func New(logger *log.Logger, cfg Config) (*Scraper, error) {
 	s.fileWriter = s.writeFile
 	s.httpDownloader = s.downloadURLWithRetries
 	s.httpStreamer = s.downloadURLStreaming
+	s.rscDownloader = s.downloadRSCPayload
 
 	if s.config.Username != "" {
 		s.auth = "Basic " + base64.StdEncoding.EncodeToString([]byte(s.config.Username+":"+s.config.Password))
@@ -487,6 +495,7 @@ func (s *Scraper) processURL(ctx context.Context, u *url.URL, currentDepth uint)
 	fileExtension := detectFileExtension(data)
 	if currentDepth == 0 {
 		u = s.adoptStartPageRedirect(u, respURL)
+		s.detectNextApp(u, data, fileExtension)
 	}
 
 	doc, err := html.Parse(bytes.NewBuffer(data))
@@ -506,6 +515,9 @@ func (s *Scraper) processURL(ctx context.Context, u *url.URL, currentDepth uint)
 		return storeErr
 	}
 	s.submitReferences(index)
+	if fileExtension == "" && s.nextApp.Load() {
+		s.handleNextPage(ctx, u, data)
+	}
 
 	if s.queueChildPages(index, u, currentDepth) {
 		s.emitQueueChanged()
@@ -636,8 +648,11 @@ func (s *Scraper) storeDownload(u *url.URL, data []byte, doc *html.Node,
 	// because they need different file path handling:
 	// - HTML pages: add .html/.md extension, handle directory indexes
 	// - Binary files: keep original path, so /photo.jpg stays /photo.jpg
-	isHTML := false
-	if fileExtension == "" {
+	// Only HTML content gets processed as a "page" - binary files stay as-is.
+	isHTML := fileExtension == ""
+
+	// A Next.js app keeps its HTML unmodified; see nextjs.go.
+	if isHTML && !s.nextApp.Load() {
 		fixed, hasChanges, err := s.fixURLReferences(u, doc, index)
 		if err != nil {
 			s.logger.Error("Fixing file references failed",
@@ -647,8 +662,6 @@ func (s *Scraper) storeDownload(u *url.URL, data []byte, doc *html.Node,
 		} else if hasChanges {
 			data = fixed
 		}
-		// Only HTML content gets processed as a "page" - binary files stay as-is
-		isHTML = true
 	}
 
 	// In Markdown mode, convert the (URL-rewritten) HTML doc to Markdown.

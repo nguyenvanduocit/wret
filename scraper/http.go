@@ -103,7 +103,9 @@ func parseRetryAfter(headerVal string) time.Duration {
 	return 0
 }
 
-func (s *Scraper) downloadURL(ctx context.Context, u *url.URL) (*http.Response, error) {
+// downloadURL sends one GET request. extra carries per-request headers on top
+// of the configured ones (nil for a plain page or asset request).
+func (s *Scraper) downloadURL(ctx context.Context, u *url.URL, extra http.Header) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("creating HTTP request: %w", err)
@@ -115,6 +117,11 @@ func (s *Scraper) downloadURL(ctx context.Context, u *url.URL) (*http.Response, 
 	}
 
 	for key, values := range s.config.Header {
+		for _, value := range values {
+			req.Header.Set(key, value)
+		}
+	}
+	for key, values := range extra {
 		for _, value := range values {
 			req.Header.Set(key, value)
 		}
@@ -133,7 +140,7 @@ func (s *Scraper) downloadURL(ctx context.Context, u *url.URL) (*http.Response, 
 // permanent error like 403) and transfers body ownership to the caller —
 // the caller MUST close resp.Body and is responsible for status checking
 // and body consumption.
-func (s *Scraper) requestWithRetry(ctx context.Context, u *url.URL) (*http.Response, error) {
+func (s *Scraper) requestWithRetry(ctx context.Context, u *url.URL, extra http.Header) (*http.Response, error) {
 	if err := s.hostLimiter.Wait(ctx, u.Host); err != nil {
 		return nil, fmt.Errorf("rate limiter: %w", err)
 	}
@@ -144,7 +151,7 @@ func (s *Scraper) requestWithRetry(ctx context.Context, u *url.URL) (*http.Respo
 	}
 
 	for attempt := range maxRetries + 1 {
-		resp, err := s.downloadURL(ctx, u)
+		resp, err := s.downloadURL(ctx, u, extra)
 		if err != nil {
 			// If the caller's context is canceled or its deadline expired,
 			// the error chain may carry context.DeadlineExceeded even when
@@ -280,7 +287,7 @@ func (s *Scraper) closeResponseBody(resp *http.Response, u *url.URL) {
 }
 
 func (s *Scraper) downloadURLWithRetries(ctx context.Context, u *url.URL) ([]byte, *url.URL, error) {
-	resp, err := s.requestWithRetry(ctx, u)
+	resp, err := s.requestWithRetry(ctx, u, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -301,13 +308,44 @@ func (s *Scraper) downloadURLWithRetries(ctx context.Context, u *url.URL) ([]byt
 	return buf.Bytes(), resp.Request.URL, nil
 }
 
+// errNotRSCPayload is returned when a page answers an RSC request with
+// something other than an RSC payload (e.g. a Pages Router page).
+var errNotRSCPayload = errors.New("response is not an RSC payload")
+
+// downloadRSCPayload fetches the React Server Components payload of a Next.js
+// App Router page, which the client router requests with the "RSC: 1" header.
+func (s *Scraper) downloadRSCPayload(ctx context.Context, u *url.URL) ([]byte, error) {
+	resp, err := s.requestWithRetry(ctx, u, http.Header{http.CanonicalHeaderKey(rscHeader): {"1"}})
+	if err != nil {
+		return nil, err
+	}
+	defer s.closeResponseBody(resp, u)
+
+	if err := s.checkResponseStatus(resp, u); err != nil {
+		return nil, err
+	}
+	if contentType := resp.Header.Get("Content-Type"); !strings.HasPrefix(contentType, rscContentType) {
+		return nil, fmt.Errorf("%w: content type %q", errNotRSCPayload, contentType)
+	}
+
+	buf := &bytes.Buffer{}
+	n, err := io.Copy(buf, io.LimitReader(resp.Body, maxResponseBodySize+1)) // +1 to detect overflow
+	if err != nil {
+		return nil, fmt.Errorf("reading RSC payload: %w", err)
+	}
+	if n > maxResponseBodySize {
+		return nil, fmt.Errorf("RSC payload exceeded %d bytes for URL %s", maxResponseBodySize, u.String())
+	}
+	return buf.Bytes(), nil
+}
+
 // downloadURLStreaming performs the same retry/rate-limit flow as
 // downloadURLWithRetries, but streams the response body directly to filePath
 // instead of buffering in memory. Use for large assets with no processor.
 // Caller must ensure the parent directory exists before calling.
 // On any error after os.Create, the partial file is removed.
 func (s *Scraper) downloadURLStreaming(ctx context.Context, u *url.URL, filePath string) (*url.URL, error) {
-	resp, err := s.requestWithRetry(ctx, u)
+	resp, err := s.requestWithRetry(ctx, u, nil)
 	if err != nil {
 		return nil, err
 	}
