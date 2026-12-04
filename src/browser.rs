@@ -1,7 +1,7 @@
 //! Imperative shell around CloakBrowser over the Chrome DevTools Protocol:
 //! launching, recording traffic, replaying traffic, waiting for the page to settle.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,16 +15,19 @@ use chromiumoxide::cdp::browser_protocol::fetch::{
     GetResponseBodyParams, HeaderEntry, RequestPattern, RequestStage,
 };
 use chromiumoxide::cdp::browser_protocol::network::{
-    ErrorReason, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, Headers,
-    Request, SetBypassServiceWorkerParams, SetCacheDisabledParams, SetExtraHttpHeadersParams,
+    ClearBrowserCookiesParams, ErrorReason, EventLoadingFailed, EventLoadingFinished,
+    EventRequestWillBeSent, Headers, Request, ResourceType, SetBypassServiceWorkerParams,
+    SetCacheDisabledParams, SetExtraHttpHeadersParams,
 };
+use chromiumoxide::cdp::browser_protocol::storage::ClearDataForOriginParams;
 use chromiumoxide::page::Page;
 use futures::StreamExt;
 use serde::de::DeserializeOwned;
 use tokio::task::JoinHandle;
 
 use crate::archive::{
-    ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, request_variant, sha256_hex,
+    ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, origins_of, parse_range, plan_range,
+    recorded_span, request_variant, sha256_hex,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -37,6 +40,8 @@ pub struct BrowserOptions {
     pub proxy: Option<String>,
     pub user_agent: Option<String>,
     pub headers: Vec<(String, String)>,
+    /// Run Chromium without its sandbox (CI containers that forbid user namespaces).
+    pub no_sandbox: bool,
 }
 
 /// A running browser with one tab.
@@ -46,7 +51,11 @@ pub struct Session {
     tasks: Vec<JoinHandle<()>>,
     temp_profile: Option<PathBuf>,
     pub page: Arc<Page>,
-    inflight: Arc<Mutex<HashSet<String>>>,
+    /// Requests in flight: CDP request id -> URL without query.
+    inflight: Arc<Mutex<HashMap<String, String>>>,
+    /// URLs that were still loading when a settle timed out (long-poll, streams).
+    /// Later settles ignore them instead of waiting the full timeout every time.
+    persistent: Mutex<HashSet<String>>,
 }
 
 impl Session {
@@ -107,6 +116,7 @@ impl Session {
             temp_profile,
             page,
             inflight: Arc::default(),
+            persistent: Mutex::default(),
         };
         session.track_inflight().await?;
         Ok(session)
@@ -119,17 +129,20 @@ impl Session {
         let inflight = self.inflight.clone();
         self.tasks.push(tokio::spawn(async move {
             loop {
-                let (id, add) = tokio::select! {
-                    Some(e) = sent.next() => (e.request_id.inner().clone(), true),
-                    Some(e) = done.next() => (e.request_id.inner().clone(), false),
-                    Some(e) = failed.next() => (e.request_id.inner().clone(), false),
+                let (id, started) = tokio::select! {
+                    Some(e) = sent.next() => {
+                        // Streams never finish loading; they are not part of "settled".
+                        let streaming = matches!(e.r#type, Some(ResourceType::EventSource | ResourceType::WebSocket));
+                        (e.request_id.inner().clone(), (!streaming).then(|| strip_query(&e.request.url)))
+                    }
+                    Some(e) = done.next() => (e.request_id.inner().clone(), None),
+                    Some(e) = failed.next() => (e.request_id.inner().clone(), None),
                     else => break,
                 };
-                if let Ok(mut set) = inflight.lock() {
-                    if add {
-                        set.insert(id)
-                    } else {
-                        set.remove(&id)
+                if let Ok(mut map) = inflight.lock() {
+                    match started {
+                        Some(url) => map.insert(id, url),
+                        None => map.remove(&id),
                     };
                 }
             }
@@ -156,6 +169,8 @@ impl Session {
         let page = self.page.clone();
         let sink = recording.clone();
         self.tasks.push(tokio::spawn(async move {
+            // Sequential on purpose: recording order decides which response replay
+            // serves first, so it must follow the browser's event order.
             while let Some(event) = paused.next().await {
                 if let Err(e) = record_one(&page, &dir, &event, &sink).await {
                     eprintln!("record {}: {e:#}", event.request.url);
@@ -184,58 +199,80 @@ impl Session {
             )
             .await?;
         let page = self.page.clone();
-        let sink = misses.clone();
+        let replayer = Replayer {
+            index,
+            exchanges,
+            dir,
+            misses: misses.clone(),
+        };
         self.tasks.push(tokio::spawn(async move {
             while let Some(event) = paused.next().await {
-                let req = &event.request;
-                let key = RequestKey::new(
-                    &req.method,
-                    &req.url,
-                    request_variant(&request_headers(req)),
-                    request_body(req).map(|b| sha256_hex(&b)),
-                );
-                let found = index.lookup(&key);
-                let result = match found {
-                    Some(m) => fulfill(&page, &dir, &event, &exchanges[m.index()]).await,
-                    None => {
-                        sink.push(Miss {
-                            method: req.method.clone(),
-                            url: req.url.clone(),
-                            resource_type: format!("{:?}", event.resource_type),
-                        });
-                        page.execute(FailRequestParams::new(
-                            event.request_id.clone(),
-                            ErrorReason::InternetDisconnected,
-                        ))
-                        .await
-                        .map(|_| ())
-                        .map_err(Into::into)
-                    }
-                };
-                if let Err(e) = result {
-                    eprintln!("replay {}: {e:#}", req.url);
-                }
-                if matches!(found, Some(Match::BodyDiffers(_))) {
-                    sink.note_body_differs();
-                }
+                replayer.answer(&page, &event).await;
             }
         }));
         Ok(misses)
     }
 
     /// Waits until no request has been in flight for `quiet`, or `max` passes.
+    /// Requests still open at a timeout are remembered as persistent (long-poll,
+    /// streaming) and ignored from then on.
     pub async fn settle(&self, quiet: Duration, max: Duration) {
         let start = Instant::now();
         let mut idle_since = Instant::now();
         while start.elapsed() < max {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let busy = self.inflight.lock().map(|s| !s.is_empty()).unwrap_or(false);
-            if busy {
+            if self.pending().is_empty() {
+                if idle_since.elapsed() >= quiet {
+                    return;
+                }
+            } else {
                 idle_since = Instant::now();
-            } else if idle_since.elapsed() >= quiet {
-                return;
             }
         }
+        let stuck = self.pending();
+        if let Ok(mut persistent) = self.persistent.lock() {
+            for url in stuck {
+                eprintln!("never finishes loading, ignored from now on: {url}");
+                persistent.insert(url);
+            }
+        }
+    }
+
+    /// In-flight URLs that are not known to be persistent.
+    fn pending(&self) -> Vec<String> {
+        let persistent = self
+            .persistent
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default();
+        self.inflight
+            .lock()
+            .map(|m| {
+                m.values()
+                    .filter(|u| !persistent.contains(*u))
+                    .cloned()
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Deletes cookies and all storage (localStorage, IndexedDB, cache, ...) for
+    /// the given origins, so the next page load starts from a clean slate.
+    pub async fn clear_site_data(&self, origins: &[String]) -> Result<()> {
+        if origins.is_empty() {
+            return Ok(());
+        }
+        self.page
+            .execute(ClearBrowserCookiesParams::default())
+            .await?;
+        for origin in origins {
+            self.page
+                .execute(ClearDataForOriginParams::new(origin.clone(), "all"))
+                .await?;
+        }
+        Ok(())
     }
 
     pub async fn eval<T: DeserializeOwned>(&self, js: &str) -> Result<T> {
@@ -244,8 +281,8 @@ impl Session {
     }
 
     pub async fn goto(&self, url: &str) -> Result<()> {
-        if let Ok(mut set) = self.inflight.lock() {
-            set.clear();
+        if let Ok(mut map) = self.inflight.lock() {
+            map.clear();
         }
         self.page.goto(url).await?;
         Ok(())
@@ -284,6 +321,13 @@ pub struct Recording(Arc<Mutex<Vec<Exchange>>>);
 impl Recording {
     pub fn snapshot(&self) -> Vec<Exchange> {
         self.0.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+    /// Origins of everything recorded so far.
+    pub fn origins(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .map(|v| origins_of(v.iter().map(|e| e.url.as_str())))
+            .unwrap_or_default()
     }
     /// Keeps the exchange unless the same request already got the same response
     /// (headers are ignored: `Date` and friends change on every response).
@@ -395,15 +439,119 @@ async fn record_one(
     Ok(())
 }
 
-async fn fulfill(
-    page: &Page,
-    dir: &ArchiveDir,
-    event: &EventRequestPaused,
-    ex: &Exchange,
-) -> Result<()> {
-    let mut params = FulfillRequestParams::new(event.request_id.clone(), ex.status);
+/// Answers paused requests from the archive.
+struct Replayer {
+    index: ReplayIndex,
+    exchanges: Vec<Exchange>,
+    dir: ArchiveDir,
+    misses: Misses,
+}
+
+/// A response to send back to the page.
+struct Reply {
+    status: i64,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+}
+
+impl Replayer {
+    async fn answer(&self, page: &Page, event: &EventRequestPaused) {
+        let req = &event.request;
+        let headers = request_headers(req);
+        let key = RequestKey::new(
+            &req.method,
+            &req.url,
+            request_variant(&headers),
+            request_body(req).map(|b| sha256_hex(&b)),
+        );
+        let range = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("range"))
+            .and_then(|(_, v)| parse_range(v));
+        let found = self.index.lookup(&key);
+        if matches!(found, Some(Match::BodyDiffers(_))) {
+            self.misses.note_body_differs();
+        }
+        let reply = match range {
+            Some(r) => self.range_reply(&key, r),
+            None => found
+                .map(|m| self.full_reply(&self.exchanges[m.index()]))
+                .transpose(),
+        };
+        let sent = match reply {
+            Ok(Some(reply)) => fulfill(page, event, reply).await,
+            Ok(None) => {
+                self.misses.push(Miss {
+                    method: req.method.clone(),
+                    url: req.url.clone(),
+                    resource_type: format!("{:?}", event.resource_type),
+                });
+                fail(page, event).await
+            }
+            // A reply that cannot be built must still release the request, or the page hangs.
+            Err(e) => {
+                eprintln!("replay {}: {e:#}", req.url);
+                fail(page, event).await
+            }
+        };
+        if let Err(e) = sent {
+            eprintln!("replay {}: {e:#}", req.url);
+        }
+    }
+
+    fn full_reply(&self, ex: &Exchange) -> Result<Reply> {
+        let body = ex.body.as_deref().map(|h| self.dir.body(h)).transpose()?;
+        Ok(Reply {
+            status: ex.status,
+            headers: ex.headers.clone(),
+            body,
+        })
+    }
+
+    /// Cuts the requested bytes out of any recording (200 or 206) that holds them.
+    fn range_reply(
+        &self,
+        key: &RequestKey,
+        range: crate::archive::ByteRange,
+    ) -> Result<Option<Reply>> {
+        for &i in self.index.candidates(key) {
+            let ex = &self.exchanges[i];
+            let Some(hash) = &ex.body else { continue };
+            let body = self.dir.body(hash)?;
+            let len = body.len() as u64;
+            let Some((offset, total)) = recorded_span(ex.status, &ex.headers, len) else {
+                continue;
+            };
+            let Some((start, end)) = plan_range(range, offset, len, total) else {
+                continue;
+            };
+            let from = usize::try_from(start - offset)?;
+            let to = usize::try_from(end - offset)?;
+            let mut headers: Vec<(String, String)> = ex
+                .headers
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("content-range"))
+                .cloned()
+                .collect();
+            headers.push((
+                "Content-Range".into(),
+                format!("bytes {start}-{end}/{total}"),
+            ));
+            return Ok(Some(Reply {
+                status: 206,
+                headers,
+                body: Some(body[from..=to].to_vec()),
+            }));
+        }
+        Ok(None)
+    }
+}
+
+async fn fulfill(page: &Page, event: &EventRequestPaused, reply: Reply) -> Result<()> {
+    let mut params = FulfillRequestParams::new(event.request_id.clone(), reply.status);
     params.response_headers = Some(
-        ex.headers
+        reply
+            .headers
             .iter()
             // The body is served decoded and whole; stale encoding/length headers would corrupt it.
             .filter(|(k, _)| {
@@ -415,11 +563,24 @@ async fn fulfill(
             .map(|(k, v)| HeaderEntry::new(k.clone(), v.clone()))
             .collect(),
     );
-    if let Some(hash) = &ex.body {
-        params.body = Some(BASE64_STANDARD.encode(dir.body(hash)?).into());
+    if let Some(body) = reply.body {
+        params.body = Some(BASE64_STANDARD.encode(body).into());
     }
     page.execute(params).await?;
     Ok(())
+}
+
+async fn fail(page: &Page, event: &EventRequestPaused) -> Result<()> {
+    page.execute(FailRequestParams::new(
+        event.request_id.clone(),
+        ErrorReason::InternetDisconnected,
+    ))
+    .await?;
+    Ok(())
+}
+
+fn strip_query(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or_default().to_string()
 }
 
 fn request_headers(req: &Request) -> Vec<(String, String)> {
@@ -446,25 +607,35 @@ fn request_body(req: &Request) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Chromium switches, written WITHOUT the leading `--`: chromiumoxide adds it
+/// (`"fingerprint=1"` becomes `--fingerprint=1`; `"--x"` would become `----x`,
+/// which Chromium silently ignores).
 fn launch_args(opts: &BrowserOptions) -> Vec<String> {
     let mut args = vec![
-        "--no-first-run".to_string(),
-        "--no-default-browser-check".to_string(),
-        "--password-store=basic".to_string(),
-        "--use-mock-keychain".to_string(),
-        "--disable-background-timer-throttling".to_string(),
-        "--disable-backgrounding-occluded-windows".to_string(),
-        "--disable-renderer-backgrounding".to_string(),
-        format!("--fingerprint={}", 10_000 + nanos() % 90_000),
+        "no-first-run".to_string(),
+        "no-default-browser-check".to_string(),
+        "password-store=basic".to_string(),
+        "use-mock-keychain".to_string(),
+        "disable-background-timer-throttling".to_string(),
+        "disable-backgrounding-occluded-windows".to_string(),
+        "disable-renderer-backgrounding".to_string(),
+        // Keep cross-site iframes in the page's process: request interception is
+        // set up on the page, so out-of-process iframes would bypass record and replay.
+        "disable-site-isolation-trials".to_string(),
+        "disable-features=IsolateOrigins,site-per-process".to_string(),
+        format!("fingerprint={}", 10_000 + nanos() % 90_000),
     ];
+    if opts.no_sandbox {
+        args.push("no-sandbox".to_string());
+    }
     if cfg!(target_os = "macos") {
-        args.push("--fingerprint-platform=macos".to_string());
+        args.push("fingerprint-platform=macos".to_string());
     }
     if let Some(p) = &opts.proxy {
-        args.push(format!("--proxy-server={p}"));
+        args.push(format!("proxy-server={p}"));
     }
     if let Some(ua) = &opts.user_agent {
-        args.push(format!("--user-agent={ua}"));
+        args.push(format!("user-agent={ua}"));
     }
     args
 }
@@ -510,4 +681,22 @@ fn find_cloakbrowser() -> Result<PathBuf> {
         binary.display()
     );
     Ok(binary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_args_carry_no_dashes_because_chromiumoxide_adds_them() {
+        let opts = BrowserOptions {
+            proxy: Some("socks5://h:1".into()),
+            user_agent: Some("UA".into()),
+            ..BrowserOptions::default()
+        };
+        let args = launch_args(&opts);
+        assert!(args.iter().all(|a| !a.starts_with('-')), "{args:?}");
+        assert!(args.contains(&"proxy-server=socks5://h:1".to_string()));
+        assert!(args.contains(&"user-agent=UA".to_string()));
+    }
 }

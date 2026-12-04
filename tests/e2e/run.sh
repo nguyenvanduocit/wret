@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# End-to-end test on the real surface: capture the fixture site in a browser,
+# stop the site, then verify the offline replica. Then break the archive and
+# check that verify notices.
+#
+# Env: WRET (binary, default target/release/wret), WRET_BROWSER_ARGS (extra
+# browser flags, e.g. "--browser /usr/bin/google-chrome --no-sandbox"),
+# PORT (default 18450; PORT+1 serves the cross-site iframe).
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+wret="${WRET:-$here/../../target/release/wret}"
+port="${PORT:-18450}"
+read -r -a browser_args <<< "${WRET_BROWSER_ARGS:-}"
+work="$(mktemp -d)"
+pids=()
+
+cleanup() {
+  for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+stop_servers() {
+  for p in "${pids[@]}"; do kill "$p" 2>/dev/null || true; done
+  pids=()
+}
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+python3 "$here/server.py" "$here/site" "$port" & pids+=($!)
+python3 "$here/server.py" "$here/site" "$((port + 1))" & pids+=($!)
+for _ in $(seq 50); do curl -sf "http://127.0.0.1:$port/" >/dev/null && break; sleep 0.1; done
+
+echo "== capture"
+"$wret" capture "http://127.0.0.1:$port/" -o "$work/archive" "${browser_args[@]}"
+
+echo "== archive contents"
+python3 - "$work/archive/archive.json" <<'EOF'
+import json, sys
+urls = {x["url"].split("/", 3)[3] for x in json.load(open(sys.argv[1]))["exchanges"]}
+need = {"bottom.png": "lazy image below the fold", "more.json": "content loaded on scroll",
+        "frame.js": "cross-site iframe subresource", "data.txt": "range request"}
+missing = [f"{k} ({v})" for k, v in need.items() if k not in urls]
+if missing:
+    sys.exit("missing from archive: " + ", ".join(missing))
+print("all expected resources recorded")
+EOF
+
+stop_servers
+curl -sf "http://127.0.0.1:$port/" >/dev/null && fail "fixture server still up"
+
+echo "== verify (site offline)"
+"$wret" verify "$work/archive" --cases 12 "${browser_args[@]}" || fail "verify should pass"
+
+echo "== verify a broken replica"
+python3 - "$work/archive" <<'EOF'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+archive = json.loads((root / "archive.json").read_text())
+body = b'{"text": "tampered"}'
+digest = hashlib.sha256(body).hexdigest()
+(root / "bodies" / digest).write_bytes(body)
+for x in archive["exchanges"]:
+    if x["url"].endswith("/more.json"):
+        x["body"] = digest
+(root / "archive.json").write_text(json.dumps(archive))
+EOF
+if "$wret" verify "$work/archive" --cases 4 "${browser_args[@]}"; then
+  fail "verify should fail on a tampered archive"
+fi
+echo "PASS: e2e"

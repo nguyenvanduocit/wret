@@ -104,9 +104,20 @@ pub async fn candidates(session: &Session) -> Result<Vec<Candidate>> {
     session.eval(CANDIDATES_JS).await
 }
 
-pub async fn perform(session: &Session, action: &Action, settle: Settle) -> Result<()> {
+/// Performs one action and waits for the page to settle. A `Navigate` stands
+/// for opening the URL in a fresh tab: cookies and storage of `clean_origins`
+/// are deleted first, so the result does not depend on earlier actions.
+pub async fn perform(
+    session: &Session,
+    action: &Action,
+    settle: Settle,
+    clean_origins: &[String],
+) -> Result<()> {
     match action {
-        Action::Navigate { url } => session.goto(url).await?,
+        Action::Navigate { url } => {
+            session.clear_site_data(clean_origins).await?;
+            session.goto(url).await?
+        }
         Action::Click { selector, .. } => {
             let js = format!(
                 "(() => {{ const el = document.querySelector({}); if (!el) return false; el.click(); return true; }})()",
@@ -119,5 +130,29 @@ pub async fn perform(session: &Session, action: &Action, settle: Settle) -> Resu
         }
     }
     session.settle(settle.quiet, settle.max).await;
+    scroll_through(session, settle).await
+}
+
+/// Scroll steps before giving up on reaching the bottom (infinite feeds never end).
+const MAX_SCROLL_STEPS: usize = 20;
+
+const SCROLL_STEP_JS: &str = "(() => { window.scrollBy(0, window.innerHeight); \
+    return window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 2; })()";
+
+/// Scrolls to the bottom one screen at a time, then back to the top, so content
+/// that loads when it scrolls into view (lazy images, infinite lists) is loaded
+/// — the same way in capture and in verify.
+async fn scroll_through(session: &Session, settle: Settle) -> Result<()> {
+    for _ in 0..MAX_SCROLL_STEPS {
+        let at_bottom: bool = session.eval(SCROLL_STEP_JS).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if at_bottom {
+            break;
+        }
+    }
+    session.settle(settle.quiet, settle.max).await;
+    let _: bool = session
+        .eval("(() => { window.scrollTo(0, 0); return true; })()")
+        .await?;
     Ok(())
 }

@@ -96,6 +96,54 @@ impl Graph {
     }
 }
 
+impl Graph {
+    /// Walks from the root that together take every reachable transition at
+    /// least once: for each transition not yet taken, the shortest path to its
+    /// source followed by the transition itself.
+    pub fn covering_walks(&self) -> Vec<Vec<usize>> {
+        let n = self.states.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut via: Vec<Option<usize>> = vec![None; n];
+        let mut seen = vec![false; n];
+        seen[0] = true;
+        let mut queue = std::collections::VecDeque::from([0]);
+        while let Some(at) = queue.pop_front() {
+            for e in self.outgoing(at) {
+                let to = self.edges[e].to;
+                if !seen[to] {
+                    seen[to] = true;
+                    via[to] = Some(e);
+                    queue.push_back(to);
+                }
+            }
+        }
+        let path_to = |state: StateId| {
+            let mut path = Vec::new();
+            let mut at = state;
+            while let Some(e) = via[at] {
+                path.push(e);
+                at = self.edges[e].from;
+            }
+            path.reverse();
+            path
+        };
+        let mut taken = std::collections::HashSet::new();
+        let mut walks = Vec::new();
+        for (e, edge) in self.edges.iter().enumerate() {
+            if taken.contains(&e) || !seen[edge.from] {
+                continue;
+            }
+            let mut walk = path_to(edge.from);
+            walk.push(e);
+            taken.extend(walk.iter().copied());
+            walks.push(walk);
+        }
+        walks
+    }
+}
+
 /// Identity of what a page shows. Whitespace is collapsed and each number becomes `#`
 /// so clocks, counters and relative dates do not split one state into many.
 pub fn fingerprint(title: &str, text: &str) -> String {
@@ -143,6 +191,24 @@ mod tests {
         assert_eq!(g.intern("https://a.com/#x", "t", "f1"), (0, true));
         assert_eq!(g.intern("https://a.com/", "t", "f1"), (0, false));
         assert_eq!(g.intern("https://a.com/", "t", "f2"), (1, true));
+    }
+
+    #[test]
+    fn covering_walks_take_every_reachable_transition() {
+        let mut g = Graph::default();
+        for u in [
+            "https://a.com/",
+            "https://a.com/b",
+            "https://a.com/c",
+            "https://a.com/x",
+        ] {
+            g.intern(u, "", "");
+        }
+        g.add_edge(0, nav("https://a.com/b"), 1); // e0
+        g.add_edge(1, nav("https://a.com/c"), 2); // e1
+        g.add_edge(2, nav("https://a.com/"), 0); // e2
+        g.add_edge(3, nav("https://a.com/"), 0); // e3: state 3 is unreachable from the root
+        assert_eq!(g.covering_walks(), vec![vec![0], vec![0, 1], vec![0, 1, 2]]);
     }
 
     #[test]

@@ -50,6 +50,15 @@ impl UrlFilter {
         })
     }
 
+    /// The same rules, scoped to the origin of `url` (used when the start page
+    /// redirects to another origin, e.g. `www.example.com` -> `example.com`).
+    pub fn with_origin(&self, url: &Url) -> Self {
+        Self {
+            origin: url.origin(),
+            ..self.clone()
+        }
+    }
+
     /// Same origin as the root, passes `--include` (if any) and no `--exclude`.
     pub fn allows(&self, url: &Url) -> bool {
         if !matches!(url.scheme(), "http" | "https") || url.origin() != self.origin {

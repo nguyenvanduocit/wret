@@ -15,7 +15,7 @@ use anyhow::{Result, anyhow};
 use proptest::collection::vec;
 use proptest::test_runner::{Config, TestCaseError, TestError, TestRunner};
 
-use crate::archive::{ArchiveDir, normalize_url};
+use crate::archive::{ArchiveDir, normalize_url, origins_of};
 use crate::browser::{BrowserOptions, Miss, Misses, Session};
 use crate::graph::{Action, Graph, State};
 use crate::probe::{self, Settle};
@@ -46,53 +46,35 @@ pub async fn run(archive: &Path, browser: &BrowserOptions, params: Params) -> Re
     let dir = ArchiveDir::open(archive)?;
     let (archive, graph) = dir.load()?;
     anyhow::ensure!(!graph.states.is_empty(), "archive has no recorded states");
+    // Every navigation starts from clean cookies and storage, as in capture, so
+    // one test case cannot leak state into the next.
+    let origins = origins_of(archive.exchanges.iter().map(|e| e.url.as_str()));
     let mut session = Session::launch(browser).await?;
     let misses = session.replay(dir, archive.exchanges).await?;
+    let ctx = Arc::new(Ctx {
+        session,
+        misses: misses.clone(),
+        covered: Mutex::default(),
+        settle: params.settle,
+        origins,
+    });
 
     let graph = Arc::new(graph);
-    let covered = Arc::new(Mutex::new(Coverage::default()));
-    let handle = tokio::runtime::Handle::current();
-    let (outcome, session) = {
-        let (graph, covered, misses) = (graph.clone(), covered.clone(), misses.clone());
-        tokio::task::spawn_blocking(move || {
-            let mut runner = TestRunner::new(Config {
-                cases: params.cases,
-                failure_persistence: None,
-                max_shrink_iters: 64,
-                ..Config::default()
-            });
-            // An empty walk checks the root page alone; picks never exceed the
-            // widest branching, so shrinking converges in a few runs.
-            let strategy = vec(0..max_out_degree(&graph), 0..=params.max_steps);
-            let outcome = runner.run(&strategy, |picks| {
-                handle.block_on(check_walk(
-                    &session,
-                    &graph,
-                    &picks,
-                    &misses,
-                    &covered,
-                    params.settle,
-                ))
-            });
-            (outcome, session)
-        })
-        .await?
+    let failure = match sweep(&ctx, &graph).await {
+        Some(failure) => Some(failure),
+        None => random_walks(ctx.clone(), graph.clone(), params).await?,
     };
-    session.close().await?;
+    let actions = |walk: &[usize]| {
+        walk.iter()
+            .map(|&e| graph.edges[e].action.clone())
+            .collect()
+    };
+    let failure = failure.map(|(walk, reason)| (actions(&walk), reason));
 
-    let failure = match outcome {
-        Ok(()) => None,
-        Err(TestError::Fail(reason, picks)) => {
-            let actions = graph
-                .walk(&picks)
-                .iter()
-                .map(|&e| graph.edges[e].action.clone())
-                .collect();
-            Some((actions, reason.to_string()))
-        }
-        Err(TestError::Abort(reason)) => return Err(anyhow!("verification aborted: {reason}")),
-    };
-    let cov = covered
+    let ctx = Arc::try_unwrap(ctx).map_err(|_| anyhow!("verification still running"))?;
+    ctx.session.close().await?;
+    let cov = ctx
+        .covered
         .lock()
         .map_err(|_| anyhow!("coverage lock poisoned"))?;
     let mut minor_misses = cov.minor_misses.iter().cloned().collect::<Vec<_>>();
@@ -108,6 +90,60 @@ pub async fn run(archive: &Path, browser: &BrowserOptions, params: Params) -> Re
     })
 }
 
+/// Everything a test case needs.
+struct Ctx {
+    session: Session,
+    misses: Misses,
+    covered: Mutex<Coverage>,
+    settle: Settle,
+    /// Origins whose cookies and storage are wiped before each navigation.
+    origins: Vec<String>,
+}
+
+/// First pass: walks that take every transition at least once.
+/// Returns the first failing walk, which is already a shortest path.
+async fn sweep(ctx: &Ctx, graph: &Graph) -> Option<(Vec<usize>, String)> {
+    for walk in graph.covering_walks() {
+        if let Err(f) = check_walk(ctx, graph, &walk).await {
+            // Report only the steps up to the one that failed.
+            return Some((walk[..f.steps].to_vec(), f.reason));
+        }
+    }
+    None
+}
+
+/// Second pass: random walks (proptest), shrunk to the shortest failing walk.
+async fn random_walks(
+    ctx: Arc<Ctx>,
+    graph: Arc<Graph>,
+    params: Params,
+) -> Result<Option<(Vec<usize>, String)>> {
+    let handle = tokio::runtime::Handle::current();
+    let g = graph.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let mut runner = TestRunner::new(Config {
+            cases: params.cases,
+            failure_persistence: None,
+            max_shrink_iters: 64,
+            ..Config::default()
+        });
+        // An empty walk checks the root page alone; picks never exceed the
+        // widest branching, so shrinking converges in a few runs.
+        let strategy = vec(0..max_out_degree(&g), 0..=params.max_steps);
+        runner.run(&strategy, |picks| {
+            handle
+                .block_on(check_walk(&ctx, &g, &g.walk(&picks)))
+                .map_err(|f| TestCaseError::fail(f.reason))
+        })
+    })
+    .await?;
+    match outcome {
+        Ok(()) => Ok(None),
+        Err(TestError::Fail(reason, picks)) => Ok(Some((graph.walk(&picks), reason.to_string()))),
+        Err(TestError::Abort(reason)) => Err(anyhow!("verification aborted: {reason}")),
+    }
+}
+
 #[derive(Debug, Default)]
 struct Coverage {
     edges: HashSet<usize>,
@@ -115,31 +151,37 @@ struct Coverage {
     minor_misses: HashSet<Miss>,
 }
 
-/// One test case: walk from the root, checking every state along the way.
-async fn check_walk(
-    session: &Session,
-    graph: &Graph,
-    picks: &[usize],
-    misses: &Misses,
-    covered: &Mutex<Coverage>,
-    settle: Settle,
-) -> Result<(), TestCaseError> {
+/// Why a walk failed, and how many of its steps ran (0 = the root page itself).
+struct WalkFailure {
+    steps: usize,
+    reason: String,
+}
+
+/// One test case: follow `walk` (edge indices) from the root, checking every
+/// state along the way.
+async fn check_walk(ctx: &Ctx, graph: &Graph, walk: &[usize]) -> Result<(), WalkFailure> {
+    let at = |steps: usize| move |reason: String| WalkFailure { steps, reason };
+    let (session, misses, covered) = (&ctx.session, &ctx.misses, &ctx.covered);
     let root = &graph.states[0];
     misses.take();
     let start = Action::Navigate {
         url: root.url.clone(),
     };
-    probe::perform(session, &start, settle)
+    probe::perform(session, &start, ctx.settle, &ctx.origins)
         .await
-        .map_err(fail("load root"))?;
-    expect_state(session, root, misses, covered, "root").await?;
-    for (step, &edge) in graph.walk(picks).iter().enumerate() {
+        .map_err(|e| at(0)(format!("load root: {e:#}")))?;
+    expect_state(session, root, misses, covered, "root")
+        .await
+        .map_err(at(0))?;
+    for (step, &edge) in walk.iter().enumerate() {
         let e = &graph.edges[edge];
-        let ctx = format!("step {} {:?}", step + 1, e.action);
-        probe::perform(session, &e.action, settle)
+        let label = format!("step {} {:?}", step + 1, e.action);
+        probe::perform(session, &e.action, ctx.settle, &ctx.origins)
             .await
-            .map_err(fail(&ctx))?;
-        expect_state(session, &graph.states[e.to], misses, covered, &ctx).await?;
+            .map_err(|err| at(step + 1)(format!("{label}: {err:#}")))?;
+        expect_state(session, &graph.states[e.to], misses, covered, &label)
+            .await
+            .map_err(at(step + 1))?;
         if let Ok(mut c) = covered.lock() {
             c.edges.insert(edge);
         }
@@ -153,8 +195,10 @@ async fn expect_state(
     misses: &Misses,
     covered: &Mutex<Coverage>,
     ctx: &str,
-) -> Result<(), TestCaseError> {
-    let obs = probe::observe(session).await.map_err(fail(ctx))?;
+) -> Result<(), String> {
+    let obs = probe::observe(session)
+        .await
+        .map_err(|e| format!("{ctx}: {e:#}"))?;
     let (critical, minor): (Vec<Miss>, Vec<Miss>) = misses
         .take()
         .into_iter()
@@ -163,25 +207,25 @@ async fn expect_state(
         c.minor_misses.extend(minor);
     }
     if let Some(m) = critical.first() {
-        return Err(TestCaseError::fail(format!(
+        return Err(format!(
             "{ctx}: {} {} ({}) is not in the archive ({} critical misses)",
             m.method,
             m.url,
             m.resource_type,
             critical.len()
-        )));
+        ));
     }
     if normalize_url(&obs.url) != expected.url {
-        return Err(TestCaseError::fail(format!(
+        return Err(format!(
             "{ctx}: landed on {} instead of {}",
             obs.url, expected.url
-        )));
+        ));
     }
     if obs.fingerprint != expected.fingerprint {
-        return Err(TestCaseError::fail(format!(
+        return Err(format!(
             "{ctx}: page content differs from recorded state {} ({:?})",
             expected.id, expected.title
-        )));
+        ));
     }
     if let Ok(mut c) = covered.lock() {
         c.states.insert(expected.id);
@@ -195,8 +239,4 @@ fn max_out_degree(graph: &Graph) -> usize {
         .max()
         .unwrap_or(0)
         .max(1)
-}
-
-fn fail(ctx: &str) -> impl Fn(anyhow::Error) -> TestCaseError + '_ {
-    move |e| TestCaseError::fail(format!("{ctx}: {e:#}"))
 }

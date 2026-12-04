@@ -17,3 +17,16 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  e2e:
+    # Capture the fixture site in a real browser, take the site offline,
+    # verify the replica, then check that a tampered archive fails.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: tests/e2e/run.sh
+        env:
+          WRET_BROWSER_ARGS: --browser /usr/bin/google-chrome --no-sandbox

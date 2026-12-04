@@ -120,6 +120,16 @@ impl RequestKey {
     }
 }
 
+/// Distinct `scheme://host:port` origins of the given URLs, sorted.
+pub fn origins_of<'a>(urls: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let set: std::collections::BTreeSet<String> = urls
+        .filter_map(|u| Url::parse(u).ok())
+        .map(|u| u.origin().ascii_serialization())
+        .filter(|o| o != "null")
+        .collect();
+    set.into_iter().collect()
+}
+
 /// How a replayed request was matched to the recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Match {
@@ -144,6 +154,8 @@ pub struct ReplayIndex {
     exact: HashMap<RequestKey, usize>,
     /// Keyed without the request body.
     loose: HashMap<RequestKey, usize>,
+    /// Every recording per key without body, in recording order (byte-range candidates).
+    all: HashMap<RequestKey, Vec<usize>>,
 }
 
 impl ReplayIndex {
@@ -152,6 +164,7 @@ impl ReplayIndex {
         for (i, ex) in exchanges.iter().enumerate() {
             let key = RequestKey::of(ex);
             index.loose.entry(key.without_body()).or_insert(i);
+            index.all.entry(key.without_body()).or_default().push(i);
             index.exact.entry(key).or_insert(i);
         }
         index
@@ -165,6 +178,82 @@ impl ReplayIndex {
             .get(&key.without_body())
             .map(|&i| Match::BodyDiffers(i))
     }
+
+    /// All recordings of this request regardless of body, in recording order.
+    pub fn candidates(&self, key: &RequestKey) -> &[usize] {
+        self.all
+            .get(&key.without_body())
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
+/// One byte range from a `Range: bytes=...` request header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteRange {
+    /// `bytes=start-` or `bytes=start-end` (end inclusive).
+    From { start: u64, end: Option<u64> },
+    /// `bytes=-n`: the last n bytes.
+    Suffix(u64),
+}
+
+/// Parses a single-range `Range` header; multi-range requests are not supported.
+pub fn parse_range(header: &str) -> Option<ByteRange> {
+    let spec = header.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (a, b) = spec.split_once('-')?;
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() {
+        return b.parse().ok().map(ByteRange::Suffix);
+    }
+    let start = a.parse().ok()?;
+    let end = if b.is_empty() {
+        None
+    } else {
+        Some(b.parse().ok()?)
+    };
+    Some(ByteRange::From { start, end })
+}
+
+/// Where a recorded body sits in the full resource: `(offset, total)`.
+/// A 200 body is the whole resource; a 206 body is described by `Content-Range`.
+pub fn recorded_span(
+    status: i64,
+    headers: &[(String, String)],
+    body_len: u64,
+) -> Option<(u64, u64)> {
+    match status {
+        200 => Some((0, body_len)),
+        206 => {
+            let value = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-range"))?
+                .1
+                .trim();
+            let (span, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+            let (start, _) = span.split_once('-')?;
+            let offset: u64 = start.trim().parse().ok()?;
+            let total = total.trim().parse().unwrap_or(offset + body_len);
+            Some((offset, total))
+        }
+        _ => None,
+    }
+}
+
+/// The absolute inclusive byte span to answer `range` with, if the recorded
+/// body (starting at `offset`, `len` bytes, resource `total` bytes) holds all of it.
+pub fn plan_range(range: ByteRange, offset: u64, len: u64, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let (start, end) = match range {
+        ByteRange::From { start, end } => (start, end.unwrap_or(total - 1).min(total - 1)),
+        ByteRange::Suffix(n) => (total.saturating_sub(n), total - 1),
+    };
+    let covered = start <= end && start >= offset && end < offset + len;
+    covered.then_some((start, end))
 }
 
 /// An API endpoint seen during capture (XHR/fetch traffic).
@@ -286,6 +375,37 @@ mod tests {
             headers: vec![],
             body: Some(resp.into()),
         }
+    }
+
+    #[test]
+    fn byte_ranges_are_cut_from_any_recording_that_covers_them() {
+        assert_eq!(
+            parse_range("bytes=6-10"),
+            Some(ByteRange::From {
+                start: 6,
+                end: Some(10)
+            })
+        );
+        assert_eq!(
+            parse_range("bytes=0-"),
+            Some(ByteRange::From {
+                start: 0,
+                end: None
+            })
+        );
+        assert_eq!(parse_range("bytes=-4"), Some(ByteRange::Suffix(4)));
+        assert_eq!(parse_range("bytes=0-1,4-5"), None);
+        // full 200 body of 12 bytes
+        assert_eq!(recorded_span(200, &[], 12), Some((0, 12)));
+        let from = |s, e| ByteRange::From { start: s, end: e };
+        assert_eq!(plan_range(from(6, Some(10)), 0, 12, 12), Some((6, 10)));
+        assert_eq!(plan_range(from(6, None), 0, 12, 12), Some((6, 11)));
+        assert_eq!(plan_range(ByteRange::Suffix(4), 0, 12, 12), Some((8, 11)));
+        // 206 chunk holding bytes 0-4 of 12 cannot answer 6-10
+        let chunk = [("Content-Range".to_string(), "bytes 0-4/12".to_string())];
+        assert_eq!(recorded_span(206, &chunk, 5), Some((0, 12)));
+        assert_eq!(plan_range(from(6, Some(10)), 0, 5, 12), None);
+        assert_eq!(plan_range(from(1, Some(3)), 0, 5, 12), Some((1, 3)));
     }
 
     #[test]

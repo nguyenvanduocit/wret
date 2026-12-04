@@ -10,7 +10,7 @@ use regex::Regex;
 use url::Url;
 
 use crate::archive::{Archive, ArchiveDir};
-use crate::browser::{BrowserOptions, Session};
+use crate::browser::{BrowserOptions, Recording, Session};
 use crate::filter::UrlFilter;
 use crate::graph::{Action, Graph, StateId};
 use crate::probe::{self, Settle};
@@ -49,6 +49,11 @@ pub async fn run(
     let recording = session.record(dir.clone()).await?;
     let mut explorer = Explorer {
         session: &session,
+        dir: dir.clone(),
+        recording: recording.clone(),
+        root_url: root.to_string(),
+        // A persistent profile carries the user's login: never wipe it.
+        clean_navigation: browser.profile_dir.is_none(),
         filter,
         limits: limits.clone(),
         danger: Regex::new(DANGEROUS_LABEL).context("danger regex")?,
@@ -62,7 +67,13 @@ pub async fn run(
         unreachable: 0,
         hit_state_limit: false,
     };
-    let explored = explorer.explore(root).await;
+    let explored = tokio::select! {
+        r = explorer.explore(root) => r,
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("interrupted: saving what was captured so far");
+            Ok(())
+        }
+    };
     let graph = std::mem::take(&mut explorer.graph);
     let (skipped_dangerous, unreachable, hit_state_limit) = (
         explorer.skipped_dangerous,
@@ -90,6 +101,11 @@ pub async fn run(
 
 struct Explorer<'a> {
     session: &'a Session,
+    dir: ArchiveDir,
+    recording: Recording,
+    root_url: String,
+    /// Delete cookies and storage before each navigation (see `probe::perform`).
+    clean_navigation: bool,
     filter: UrlFilter,
     limits: Limits,
     danger: Regex,
@@ -127,6 +143,7 @@ impl Explorer<'_> {
             for action in self.actions_from(state).await? {
                 if let Some((to, true)) = self.transition(state, &action).await? {
                     queue.push_back(to);
+                    self.save_progress()?;
                 }
                 if self.hit_state_limit {
                     return Ok(());
@@ -135,6 +152,24 @@ impl Explorer<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Writes the archive as it stands, so an interrupted capture keeps its work.
+    fn save_progress(&self) -> Result<()> {
+        let archive = Archive {
+            root_url: self.root_url.clone(),
+            exchanges: self.recording.snapshot(),
+        };
+        self.dir.save(&archive, &self.graph)
+    }
+
+    async fn perform(&self, action: &Action) -> Result<()> {
+        let clean = if self.clean_navigation {
+            self.recording.origins()
+        } else {
+            Vec::new()
+        };
+        probe::perform(self.session, action, self.limits.settle, &clean).await
     }
 
     /// In-scope actions available in `state`: clicks first (they need the tab
@@ -218,12 +253,22 @@ impl Explorer<'_> {
     /// Performs one action and interns the resulting state.
     async fn step(&mut self, action: &Action) -> Result<Option<StateId>> {
         self.at = None;
-        if let Err(e) = probe::perform(self.session, action, self.limits.settle).await {
+        if let Err(e) = self.perform(action).await {
             eprintln!("skip {action:?}: {e:#}");
             return Ok(None);
         }
         let obs = probe::observe(self.session).await?;
-        if !Url::parse(&obs.url).is_ok_and(|u| self.filter.allows(&u)) {
+        let landed = Url::parse(&obs.url).ok();
+        if let Some(url) = &landed
+            && self.graph.states.is_empty()
+            && !self.filter.allows(url)
+        {
+            // The start page redirected to another origin (www -> apex, http -> https):
+            // explore the site the user actually lands on.
+            eprintln!("start page redirected to {url}; exploring that origin");
+            self.filter = self.filter.with_origin(url);
+        }
+        if !landed.is_some_and(|u| self.filter.allows(&u)) {
             return Ok(None);
         }
         if self.graph.states.len() >= self.limits.max_states
@@ -248,10 +293,7 @@ impl Explorer<'_> {
         }
         self.at = None;
         for action in self.paths[state].clone() {
-            if probe::perform(self.session, &action, self.limits.settle)
-                .await
-                .is_err()
-            {
+            if self.perform(&action).await.is_err() {
                 self.unreachable += 1;
                 return Ok(false);
             }

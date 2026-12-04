@@ -143,6 +143,9 @@ struct BrowserArgs {
     /// Extra request header "Name: value" (repeatable)
     #[arg(short = 'H', long = "header")]
     headers: Vec<String>,
+    /// Run the browser without its sandbox (CI containers)
+    #[arg(long)]
+    no_sandbox: bool,
 }
 
 impl BrowserArgs {
@@ -163,6 +166,7 @@ impl BrowserArgs {
             proxy: self.proxy.clone(),
             user_agent: self.user_agent.clone(),
             headers,
+            no_sandbox: self.no_sandbox,
         })
     }
 }
