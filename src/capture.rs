@@ -45,13 +45,15 @@ pub async fn run(
     limits: Limits,
 ) -> Result<Summary> {
     let dir = ArchiveDir::create(out)?;
-    let mut session = Session::launch(browser).await?;
+    let clock_ms = now_ms();
+    let mut session = Session::launch(browser, clock_ms).await?;
     let recording = session.record(dir.clone()).await?;
     let mut explorer = Explorer {
         session: &session,
         dir: dir.clone(),
         recording: recording.clone(),
         root_url: root.to_string(),
+        clock_ms,
         // A persistent profile carries the user's login: never wipe it.
         clean_navigation: browser.profile_dir.is_none(),
         filter,
@@ -84,6 +86,7 @@ pub async fn run(
     session.settle(limits.settle.quiet, limits.settle.max).await;
     let archive = Archive {
         root_url: root.to_string(),
+        clock_ms,
         exchanges: recording.snapshot(),
     };
     dir.save(&archive, &graph)?;
@@ -104,6 +107,7 @@ struct Explorer<'a> {
     dir: ArchiveDir,
     recording: Recording,
     root_url: String,
+    clock_ms: i64,
     /// Delete cookies and storage before each navigation (see `probe::perform`).
     clean_navigation: bool,
     filter: UrlFilter,
@@ -158,6 +162,7 @@ impl Explorer<'_> {
     fn save_progress(&self) -> Result<()> {
         let archive = Archive {
             root_url: self.root_url.clone(),
+            clock_ms: self.clock_ms,
             exchanges: self.recording.snapshot(),
         };
         self.dir.save(&archive, &self.graph)
@@ -307,4 +312,12 @@ impl Explorer<'_> {
         self.at = Some(state);
         Ok(true)
     }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }

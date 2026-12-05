@@ -57,6 +57,14 @@ Decisions to keep:
   its `Fetch` interception.
 - A `Navigate` action means "open in a fresh tab": cookies and storage of the recorded
   origins are cleared first (`probe::perform`), in capture and verify alike.
-- Recording and replay handle requests sequentially: recording order decides which
-  response replay serves first. Parallel handling was measured with no gain.
+- Replay handles requests sequentially. Recording handles each paused response in
+  its own task (a large video body can take longer than the 30s CDP timeout and
+  must not hold up the rest), and a sequence number taken on arrival keeps the
+  archive in event order: that order decides which response replay serves first.
+- Every document gets a fixed random seed and a clock starting at the capture's
+  `clock_ms` (`browser::page_determinism_js`), in capture and verify alike: pages
+  build URLs from `crypto.getRandomValues` ids and `Date` cache busters.
+- Settle learns a request as "never finishes" only when its kind can stay open
+  (XHR, fetch, media). Documents, scripts, styles, images and fonts always finish;
+  one still loading at the timeout is a slow server, reported and waited for again.
 - Clippy denies `unwrap_used`, `expect_used`, `panic`; `unsafe_code` is forbidden.

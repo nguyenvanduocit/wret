@@ -19,6 +19,7 @@ use chromiumoxide::cdp::browser_protocol::network::{
     EventRequestWillBeSent, Headers, Request, ResourceType, SetBypassServiceWorkerParams,
     SetCacheDisabledParams, SetExtraHttpHeadersParams,
 };
+use chromiumoxide::cdp::browser_protocol::page::AddScriptToEvaluateOnNewDocumentParams;
 use chromiumoxide::cdp::browser_protocol::storage::ClearDataForOriginParams;
 use chromiumoxide::page::Page;
 use futures::StreamExt;
@@ -44,6 +45,56 @@ pub struct BrowserOptions {
     pub no_sandbox: bool,
 }
 
+/// Runs before any page script in every document, so values a page makes up in
+/// the browser come out the same in capture and verify and the replica is asked
+/// for what was recorded:
+/// - `Math.random`, `crypto.getRandomValues`, `crypto.randomUUID` draw from a
+///   PRNG with a fixed seed (ids such as `/builder/<random>`);
+/// - `Date` starts at `clock_ms` and runs from there (`?2026-11-5-7-24` cache
+///   busters).
+fn page_determinism_js(clock_ms: i64) -> String {
+    format!("(() => {{ const CLOCK_MS = {clock_ms}; {PAGE_DETERMINISM_JS} }})()")
+}
+
+const PAGE_DETERMINISM_JS: &str = r#"
+  const RealDate = Date;
+  const started = performance.now();
+  const now = () => CLOCK_MS + Math.floor(performance.now() - started);
+  class PinnedDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) super(now()); else super(...args);
+    }
+    static now() { return now(); }
+  }
+  globalThis.Date = new Proxy(PinnedDate, {
+    apply: () => new RealDate(now()).toString(),
+  });
+
+  let seed = 0x2545f491;
+  const next = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  Math.random = next;
+  const c = globalThis.crypto;
+  if (!c) return;
+  const fill = (arr) => {
+    const bytes = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(next() * 256);
+    return arr;
+  };
+  c.getRandomValues = fill;
+  if (c.randomUUID) c.randomUUID = () => {
+    const b = fill(new Uint8Array(16));
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  };
+"#;
+
 /// A running browser with one tab.
 pub struct Session {
     browser: Browser,
@@ -51,15 +102,29 @@ pub struct Session {
     tasks: Vec<JoinHandle<()>>,
     temp_profile: Option<PathBuf>,
     pub page: Arc<Page>,
-    /// Requests in flight: CDP request id -> URL without query.
-    inflight: Arc<Mutex<HashMap<String, String>>>,
-    /// URLs that were still loading when a settle timed out (long-poll, streams).
-    /// Later settles ignore them instead of waiting the full timeout every time.
+    /// Requests in flight, by CDP request id.
+    inflight: Arc<Mutex<HashMap<String, Inflight>>>,
+    /// URLs of requests that may stay open by design (long-poll, media streams)
+    /// and were still loading when a settle timed out. Later settles ignore them
+    /// instead of waiting the full timeout every time.
     persistent: Mutex<HashSet<String>>,
 }
 
+/// A request the page is waiting for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Inflight {
+    /// URL without query.
+    url: String,
+    /// XHR, fetch, media and the like may stay open on purpose (long-poll,
+    /// streaming); documents, scripts, styles, images and fonts always finish,
+    /// so one of those still loading is a slow server, not a stream.
+    may_stay_open: bool,
+}
+
 impl Session {
-    pub async fn launch(opts: &BrowserOptions) -> Result<Self> {
+    /// Launches the browser. Every document it loads sees a clock starting at
+    /// `clock_ms` and a fixed random seed (see [`page_determinism_js`]).
+    pub async fn launch(opts: &BrowserOptions, clock_ms: i64) -> Result<Self> {
         let executable = match &opts.executable {
             Some(p) => p.clone(),
             None => find_cloakbrowser()?,
@@ -99,6 +164,10 @@ impl Session {
             .await?;
         // A cached resource comes back as a bodiless 304, which cannot be replayed.
         page.execute(SetCacheDisabledParams::new(true)).await?;
+        page.execute(AddScriptToEvaluateOnNewDocumentParams::new(
+            page_determinism_js(clock_ms),
+        ))
+        .await?;
         if !opts.headers.is_empty() {
             let map: serde_json::Map<String, serde_json::Value> = opts
                 .headers
@@ -129,11 +198,18 @@ impl Session {
         let inflight = self.inflight.clone();
         self.tasks.push(tokio::spawn(async move {
             loop {
+                // `biased`: the three listeners are separate channels. Events are
+                // queued in protocol order, so draining `sent` first guarantees a
+                // request is added before its finish removes it; a random pick
+                // could remove first and leave the request "in flight" forever.
                 let (id, started) = tokio::select! {
+                    biased;
                     Some(e) = sent.next() => {
                         // Streams never finish loading; they are not part of "settled".
                         let streaming = matches!(e.r#type, Some(ResourceType::EventSource | ResourceType::WebSocket));
-                        (e.request_id.inner().clone(), (!streaming).then(|| strip_query(&e.request.url)))
+                        let finite = matches!(e.r#type, Some(ResourceType::Document | ResourceType::Script | ResourceType::Stylesheet | ResourceType::Image | ResourceType::Font));
+                        let request = Inflight { url: strip_query(&e.request.url), may_stay_open: !finite };
+                        (e.request_id.inner().clone(), (!streaming).then_some(request))
                     }
                     Some(e) = done.next() => (e.request_id.inner().clone(), None),
                     Some(e) = failed.next() => (e.request_id.inner().clone(), None),
@@ -141,7 +217,7 @@ impl Session {
                 };
                 if let Ok(mut map) = inflight.lock() {
                     match started {
-                        Some(url) => map.insert(id, url),
+                        Some(request) => map.insert(id, request),
                         None => map.remove(&id),
                     };
                 }
@@ -168,19 +244,34 @@ impl Session {
             .await?;
         let page = self.page.clone();
         let sink = recording.clone();
+        // A media-heavy page pauses hundreds of responses at once and a large
+        // video body can take longer than the CDP timeout, so each response is
+        // handled on its own (a slow one blocks no other). The sequence number
+        // keeps the recording in the browser's event order, which decides which
+        // response replay serves first.
+        let slots = Arc::new(tokio::sync::Semaphore::new(RECORD_CONCURRENCY));
         self.tasks.push(tokio::spawn(async move {
-            // Sequential on purpose: recording order decides which response replay
-            // serves first, so it must follow the browser's event order.
+            let mut seq = 0u64;
             while let Some(event) = paused.next().await {
-                if let Err(e) = record_one(&page, &dir, &event, &sink).await {
-                    eprintln!("record {}: {e:#}", event.request.url);
-                }
-                if let Err(e) = page
-                    .execute(ContinueRequestParams::new(event.request_id.clone()))
-                    .await
-                {
-                    eprintln!("continue {}: {e:#}", event.request.url);
-                }
+                seq += 1;
+                let Ok(slot) = slots.clone().acquire_owned().await else {
+                    break;
+                };
+                let (page, dir, sink) = (page.clone(), dir.clone(), sink.clone());
+                tokio::spawn(async move {
+                    match record_one(&page, &dir, &event).await {
+                        Ok(Some(exchange)) => sink.push(seq, exchange),
+                        Ok(None) => {}
+                        Err(e) => eprintln!("record {}: {e:#}", event.request.url),
+                    }
+                    if let Err(e) = page
+                        .execute(ContinueRequestParams::new(event.request_id.clone()))
+                        .await
+                    {
+                        eprintln!("continue {}: {e:#}", event.request.url);
+                    }
+                    drop(slot);
+                });
             }
         }));
         Ok(recording)
@@ -214,8 +305,9 @@ impl Session {
     }
 
     /// Waits until no request has been in flight for `quiet`, or `max` passes.
-    /// Requests still open at a timeout are remembered as persistent (long-poll,
-    /// streaming) and ignored from then on.
+    /// At a timeout, open requests that may stay open by design (long-poll,
+    /// streaming) are remembered and ignored from then on; slow ones of a kind
+    /// that always finishes are reported and waited for again next time.
     pub async fn settle(&self, quiet: Duration, max: Duration) {
         let start = Instant::now();
         let mut idle_since = Instant::now();
@@ -229,17 +321,26 @@ impl Session {
                 idle_since = Instant::now();
             }
         }
-        let stuck = self.pending();
+        let (open, slow): (Vec<_>, Vec<_>) =
+            self.pending().into_iter().partition(|r| r.may_stay_open);
         if let Ok(mut persistent) = self.persistent.lock() {
-            for url in stuck {
-                eprintln!("never finishes loading, ignored from now on: {url}");
-                persistent.insert(url);
+            for r in open {
+                eprintln!("never finishes loading, ignored from now on: {}", r.url);
+                persistent.insert(r.url);
             }
+        }
+        if let Some(first) = slow.first() {
+            eprintln!(
+                "{} resources still loading after {}s, not waited for (slow server? raise --settle-max-ms), e.g. {}",
+                slow.len(),
+                max.as_secs(),
+                first.url
+            );
         }
     }
 
-    /// In-flight URLs that are not known to be persistent.
-    fn pending(&self) -> Vec<String> {
+    /// In-flight requests whose URL is not known to be persistent.
+    fn pending(&self) -> Vec<Inflight> {
         let persistent = self
             .persistent
             .lock()
@@ -249,7 +350,7 @@ impl Session {
             .lock()
             .map(|m| {
                 m.values()
-                    .filter(|u| !persistent.contains(*u))
+                    .filter(|r| !persistent.contains(&r.url))
                     .cloned()
                     .collect::<HashSet<_>>()
                     .into_iter()
@@ -316,22 +417,26 @@ impl Session {
 
 /// Exchanges recorded so far, shared with the recording task.
 #[derive(Debug, Clone, Default)]
-pub struct Recording(Arc<Mutex<Vec<Exchange>>>);
+pub struct Recording(Arc<Mutex<Vec<(u64, Exchange)>>>);
 
 impl Recording {
     pub fn snapshot(&self) -> Vec<Exchange> {
-        self.0.lock().map(|v| v.clone()).unwrap_or_default()
+        self.0
+            .lock()
+            .map(|v| v.iter().map(|(_, e)| e.clone()).collect())
+            .unwrap_or_default()
     }
     /// Origins of everything recorded so far.
     pub fn origins(&self) -> Vec<String> {
         self.0
             .lock()
-            .map(|v| origins_of(v.iter().map(|e| e.url.as_str())))
+            .map(|v| origins_of(v.iter().map(|(_, e)| e.url.as_str())))
             .unwrap_or_default()
     }
-    /// Keeps the exchange unless the same request already got the same response
-    /// (headers are ignored: `Date` and friends change on every response).
-    fn push(&self, ex: Exchange) {
+    /// Inserts the exchange at its place in event order (`seq`). Of two equal
+    /// exchanges (same request, same response; headers are ignored: `Date` and
+    /// friends change on every response) only the earlier one is kept.
+    fn push(&self, seq: u64, ex: Exchange) {
         let same = |o: &Exchange| {
             (
                 &o.method,
@@ -349,11 +454,17 @@ impl Recording {
                 &ex.body,
             )
         };
-        if let Ok(mut v) = self.0.lock()
-            && !v.iter().any(same)
-        {
-            v.push(ex);
+        let Ok(mut v) = self.0.lock() else {
+            return;
+        };
+        if let Some(at) = v.iter().position(|(_, o)| same(o)) {
+            if v[at].0 < seq {
+                return;
+            }
+            v.remove(at);
         }
+        let at = v.partition_point(|(s, _)| *s < seq);
+        v.insert(at, (seq, ex));
     }
 }
 
@@ -393,16 +504,19 @@ impl Misses {
     }
 }
 
+/// Paused responses whose bodies are fetched at the same time while recording.
+const RECORD_CONCURRENCY: usize = 32;
+
+/// The exchange for one paused response, or `None` when there is nothing to replay.
 async fn record_one(
     page: &Page,
     dir: &ArchiveDir,
     event: &EventRequestPaused,
-    sink: &Recording,
-) -> Result<()> {
+) -> Result<Option<Exchange>> {
     let req = &event.request;
     let status = event.response_status_code.unwrap_or(0);
     if event.response_error_reason.is_some() || status == 0 || status == 304 {
-        return Ok(()); // network failure or cache revalidation: nothing to replay
+        return Ok(None); // network failure or cache revalidation: nothing to replay
     }
     let body = if (300..400).contains(&status) {
         None // redirects have no readable body
@@ -421,7 +535,7 @@ async fn record_one(
         Some(b) => Some(dir.put_body(&b)?),
         None => None,
     };
-    sink.push(Exchange {
+    Ok(Some(Exchange {
         method: req.method.clone(),
         url: req.url.clone(),
         resource_type: format!("{:?}", event.resource_type),
@@ -435,8 +549,7 @@ async fn record_one(
             .map(|h| (h.name.clone(), h.value.clone()))
             .collect(),
         body,
-    });
-    Ok(())
+    }))
 }
 
 /// Answers paused requests from the archive.

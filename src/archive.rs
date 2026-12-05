@@ -35,6 +35,10 @@ pub struct Exchange {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Archive {
     pub root_url: String,
+    /// When the capture started (ms since the Unix epoch). Every document's
+    /// clock starts here, in capture and replay alike, so URLs a page builds
+    /// from the time (cache busters, date paths) are the ones recorded.
+    pub clock_ms: i64,
     pub exchanges: Vec<Exchange>,
 }
 

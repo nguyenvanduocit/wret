@@ -276,7 +276,7 @@ async fn browse(archive: &std::path::Path, opts: &BrowserOptions) -> Result<Exit
         headed: true,
         ..opts.clone()
     };
-    let mut session = Session::launch(&opts).await?;
+    let mut session = Session::launch(&opts, recorded.clock_ms).await?;
     let misses = session.replay(dir, recorded.exchanges).await?;
     session.goto(&recorded.root_url).await?;
     println!(

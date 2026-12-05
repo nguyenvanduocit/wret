@@ -49,7 +49,7 @@ pub async fn run(archive: &Path, browser: &BrowserOptions, params: Params) -> Re
     // Every navigation starts from clean cookies and storage, as in capture, so
     // one test case cannot leak state into the next.
     let origins = origins_of(archive.exchanges.iter().map(|e| e.url.as_str()));
-    let mut session = Session::launch(browser).await?;
+    let mut session = Session::launch(browser, archive.clock_ms).await?;
     let misses = session.replay(dir, archive.exchanges).await?;
     let ctx = Arc::new(Ctx {
         session,

@@ -131,8 +131,16 @@ The profile keeps cookies between runs. Pass the same `--profile-dir` to later r
   verify, so one walk cannot leak state into the next. With `--profile-dir` capture
   keeps the profile (your login) untouched.
 - **Settling.** After an action the page counts as settled once the network is
-  idle. A request still open when the wait times out (long-poll, streaming) is
-  remembered and ignored afterwards; WebSocket and EventSource never count.
+  idle. An XHR, fetch or media request still open when the wait times out
+  (long-poll, streaming) is remembered and ignored afterwards; WebSocket and
+  EventSource never count. Pages, scripts, styles, images and fonts still loading
+  at the timeout come from a slow server: capture names them and moves on, so
+  raise `--settle-max-ms` for heavy sites.
+- **Same randomness, same clock.** Each page starts with a fixed random seed
+  (`Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`) and a clock set
+  to when the capture started, in capture and in verify. Ids and cache busters a
+  page builds in the browser then match what was recorded. `wret serve` does not
+  inject this, so such URLs miss there.
 - **Recording.** Responses are captured at the browser's network layer
   (`Fetch` domain, response stage), so content that JavaScript requests at runtime
   is captured too. The cache and service workers are disabled, and cross-site
