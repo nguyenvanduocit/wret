@@ -177,6 +177,10 @@ Keep `ca.key.pem` private: a browser that trusts `ca.pem` accepts any certificat
 wret capture https://app.example.com/ --headed --profile-dir ./profile   # log in, then let it explore
 ```
 
+Capture opens the start page and waits: log in in the browser window, then press Enter in the
+terminal to start exploring. The wait happens only when `--headed` and `--profile-dir` are both
+set and stdin is a terminal; scripts, CI and agents start exploring at once.
+
 The profile keeps cookies between runs. Pass the same `--profile-dir` to later runs.
 
 ### Capture options

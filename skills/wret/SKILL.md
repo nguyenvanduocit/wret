@@ -90,8 +90,11 @@ Judgement calls:
 - `--click-everything` clicks delete/logout/pay/submit labels and changes server
   data. Ask the user before using it on a real account.
 - `excluded` login/signup pages, or a site that shows a login wall: ask the user
-  to log in. They run `wret capture <URL> --headed --profile-dir <profile>` and
-  log in in the browser window; later captures pass the same `--profile-dir`.
+  to log in. They run `wret capture <URL> --headed --profile-dir <profile>` in
+  their own terminal, log in in the browser window, and press Enter in that
+  terminal (capture waits for it only when stdin is a terminal). You cannot
+  press Enter: ask the user to run that one command, then continue with the
+  resulting archive and the same `--profile-dir` for later captures.
   Never guess or type credentials yourself.
 - `never_finished` (one per URL, `detail` is the URL) is no defect: the live
   site never answers that request (long-poll, stream). Nothing to recapture.

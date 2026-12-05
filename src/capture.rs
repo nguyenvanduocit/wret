@@ -2,6 +2,7 @@
 //! the state graph.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, IsTerminal};
 use std::path::Path;
 use std::time::Duration;
 
@@ -70,6 +71,27 @@ pub struct Summary {
     pub report: CaptureReport,
 }
 
+const LOGIN_PROMPT: &str =
+    "log in in the browser window if the site needs it, then press Enter here to start exploring";
+
+/// A person can log in only with a visible window, a profile that keeps the
+/// login, and a terminal to press Enter in; agents and CI never wait.
+fn should_wait_for_login(headed: bool, has_profile_dir: bool, stdin_is_tty: bool) -> bool {
+    headed && has_profile_dir && stdin_is_tty
+}
+
+/// Resolves after one line (or EOF) on stdin. The read runs on a detached
+/// thread so Ctrl-C can end capture while it is still blocked.
+async fn wait_for_enter() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+        let _ = tx.send(());
+    });
+    let _ = rx.await;
+}
+
 pub async fn run(
     root: &Url,
     out: &Path,
@@ -90,6 +112,11 @@ pub async fn run(
         clock_ms,
         // A persistent profile carries the user's login: never wipe it.
         clean_navigation: browser.profile_dir.is_none(),
+        wait_for_login: should_wait_for_login(
+            browser.headed,
+            browser.profile_dir.is_some(),
+            std::io::stdin().is_terminal(),
+        ),
         filter,
         limits: limits.clone(),
         danger: Regex::new(DANGEROUS_LABEL).context("danger regex")?,
@@ -147,6 +174,8 @@ struct Explorer<'a> {
     clock_ms: i64,
     /// Delete cookies and storage before each navigation (see `probe::perform`).
     clean_navigation: bool,
+    /// Pause on the start page until the user presses Enter (manual login).
+    wait_for_login: bool,
     filter: UrlFilter,
     limits: Limits,
     danger: Regex,
@@ -167,6 +196,11 @@ struct Explorer<'a> {
 
 impl Explorer<'_> {
     async fn explore(&mut self, root: &Url) -> Result<()> {
+        if self.wait_for_login {
+            self.session.goto(root.as_str()).await?;
+            eprintln!("{LOGIN_PROMPT}");
+            wait_for_enter().await;
+        }
         let start = Action::Navigate {
             url: root.to_string(),
         };
@@ -552,6 +586,21 @@ mod tests {
             status: 200,
             headers: vec![],
             body: None,
+        }
+    }
+
+    #[test]
+    fn waits_for_login_only_with_window_profile_and_terminal() {
+        for headed in [false, true] {
+            for profile in [false, true] {
+                for tty in [false, true] {
+                    assert_eq!(
+                        should_wait_for_login(headed, profile, tty),
+                        headed && profile && tty,
+                        "headed={headed} profile={profile} tty={tty}"
+                    );
+                }
+            }
         }
     }
 
