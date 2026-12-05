@@ -307,9 +307,21 @@ impl Certs {
 
 /// Everything a connection needs, shared across connection tasks.
 struct Proxy {
+    /// `--json`: stdout carries one document, so request logs go to stderr.
+    json: bool,
     dir: ArchiveDir,
     replica: Replica,
     certs: Certs,
+}
+
+impl Proxy {
+    fn log(&self, line: String) {
+        if self.json {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    }
 }
 
 /// Chromium switches that route a browser through the replica proxy at `proxy`
@@ -371,6 +383,7 @@ pub async fn run(archive: &Path, addr: SocketAddr, json: bool) -> Result<()> {
         println!("Ctrl-C to stop.");
     }
     let proxy = Arc::new(Proxy {
+        json,
         dir,
         replica: Replica::new(recorded.exchanges),
         certs: Certs::new(ca)?,
@@ -497,7 +510,7 @@ async fn answer(
         for ex in proxy.replica.candidates(lookup_method, url, &headers) {
             let Some(hash) = &ex.body else { continue };
             if let Some(part) = range_reply(range, ex, &proxy.dir.body(hash)?) {
-                println!("206 {method} {url}");
+                proxy.log(format!("206 {method} {url}"));
                 return build_response(
                     StatusCode::PARTIAL_CONTENT,
                     &response_headers(&part.headers),
@@ -509,7 +522,7 @@ async fn answer(
     }
     match proxy.replica.answer(lookup_method, url, &headers, body_sha) {
         Answer::Miss => {
-            println!("MISS {method} {url}");
+            proxy.log(format!("MISS {method} {url}"));
             let mut resp = text(
                 StatusCode::NOT_FOUND,
                 &format!("not recorded: {method} {url}\n"),
@@ -528,7 +541,7 @@ async fn answer(
                 Match::Exact(_) => "",
                 Match::BodyDiffers(_) => " (request body differs, served the first recording)",
             };
-            println!("{status} {method} {url}{note}");
+            proxy.log(format!("{status} {method} {url}{note}"));
             let bytes = match &body {
                 Some(hash) => proxy.dir.body(hash)?,
                 None => Vec::new(),
@@ -572,6 +585,8 @@ fn text(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn chromium_args_route_through_the_proxy() {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8899));
@@ -585,8 +600,6 @@ mod tests {
             ]
         );
     }
-
-    use super::*;
 
     fn exchange(method: &str, url: &str, status: i64, headers: &[(&str, &str)]) -> Exchange {
         Exchange {
