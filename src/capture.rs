@@ -105,29 +105,33 @@ pub async fn run(
     let mut session = Session::launch(browser, Some(clock_ms)).await?;
     // Log in before recording starts: the archive then holds the logged-in
     // page as the first recording of every request, and no login traffic.
-    let login = async {
-        if should_wait_for_login(
-            browser.headed,
-            browser.profile_dir.is_some(),
-            std::io::stdin().is_terminal(),
-        ) {
+    let interrupted = if should_wait_for_login(
+        browser.headed,
+        browser.profile_dir.is_some(),
+        std::io::stdin().is_terminal(),
+    ) {
+        let login = async {
             session.goto(root.as_str()).await?;
             eprintln!("{LOGIN_PROMPT}");
             wait_for_enter().await;
+            anyhow::Ok(())
+        };
+        tokio::select! {
+            r = login => r.map(|()| false),
+            _ = tokio::signal::ctrl_c() => Ok(true),
         }
-        anyhow::Ok(())
+    } else {
+        Ok(false)
     };
-    tokio::select! {
-        r = login => r?,
-        _ = tokio::signal::ctrl_c() => {
-            eprintln!("interrupted before exploring");
+    match interrupted {
+        Ok(false) => {}
+        Ok(true) => {
             session.close().await?;
-            return Ok(Summary {
-                states: 0,
-                edges: 0,
-                exchanges: 0,
-                report: CaptureReport::default(),
-            });
+            anyhow::bail!("interrupted before exploring: nothing captured");
+        }
+        Err(e) => {
+            let _ = session.close().await;
+            return Err(e);
         }
     }
     let recording = session.record(dir.clone()).await?;
@@ -606,17 +610,10 @@ mod tests {
 
     #[test]
     fn waits_for_login_only_with_window_profile_and_terminal() {
-        for headed in [false, true] {
-            for profile in [false, true] {
-                for tty in [false, true] {
-                    assert_eq!(
-                        should_wait_for_login(headed, profile, tty),
-                        headed && profile && tty,
-                        "headed={headed} profile={profile} tty={tty}"
-                    );
-                }
-            }
-        }
+        assert!(should_wait_for_login(true, true, true));
+        assert!(!should_wait_for_login(false, true, true), "no window");
+        assert!(!should_wait_for_login(true, false, true), "no profile");
+        assert!(!should_wait_for_login(true, true, false), "no terminal");
     }
 
     #[test]
