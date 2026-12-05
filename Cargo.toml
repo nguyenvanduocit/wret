@@ -1,6 +1,6 @@
 [package]
 name = "wret"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2024"
 description = "Website Reverse Engineering Toolkit: capture any website with a real browser, replay it offline, verify the replica behaves like the recording"
 license = "MIT"

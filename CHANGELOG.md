@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased] — wret
+## [v0.6.0] - 2026-12-05 — wret
 
 The project becomes wret, a Website Reverse Engineering Toolkit written in Rust.
 The goscrape Go code is removed; its last version is commit 42546e9.

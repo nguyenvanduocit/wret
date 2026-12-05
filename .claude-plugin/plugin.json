@@ -1,7 +1,7 @@
 {
   "name": "wret",
   "description": "Capture a website with a real browser, verify the offline replica, and export its screens, frontend sources and API (OpenAPI, flows, auth) for rebuilding or documenting it. Needs the wret binary and CloakBrowser installed.",
-  "version": "0.1.0",
+  "version": "0.6.0",
   "author": { "name": "nguyenvanduocit" },
   "homepage": "https://github.com/nguyenvanduocit/wret",
   "repository": "https://github.com/nguyenvanduocit/wret",
