@@ -1,7 +1,11 @@
 """Fixture server for the wret end-to-end test.
 
 Static files with HTTP Range support, plus /poll: a long-poll request that
-stays open (like chat or live-update endpoints).
+stays open (like chat or live-update endpoints), and /r/<id>.json: any id answers `{}`
+(the page rand.html builds the id with crypto.randomUUID). HTML documents carry
+`Content-Security-Policy: connect-src 'self'`, and /csp.js names its source map
+on the other fixture server (PORT+1) in a `SourceMap` header: the page itself
+cannot fetch that map, so capture has to load it outside the page.
 Usage: python3 server.py <dir> <port>
 """
 import os
@@ -20,6 +24,9 @@ class Handler(SimpleHTTPRequestHandler):
             time.sleep(30)
             self._send(200, b"{}", "application/json")
             return
+        if re.fullmatch(r"/r/[^/?]+\.json(\?.*)?", self.path):
+            self._send(200, b"{}", "application/json")
+            return
         rng = self.headers.get("Range")
         path = self.translate_path(self.path)
         if rng and os.path.isfile(path):
@@ -35,6 +42,15 @@ class Handler(SimpleHTTPRequestHandler):
             self.wfile.write(data[start : end + 1])
             return
         super().do_GET()
+
+    def end_headers(self):
+        path = self.path.split("?")[0]
+        if path == "/" or path.endswith(".html"):
+            self.send_header("Content-Security-Policy", "connect-src 'self'")
+        if path == "/csp.js":
+            other = self.server.server_address[1] + 1
+            self.send_header("SourceMap", f"http://localhost:{other}/csp.js.map")
+        super().end_headers()
 
     def _send(self, code, body, ctype):
         self.send_response(code)

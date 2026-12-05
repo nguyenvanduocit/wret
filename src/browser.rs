@@ -14,22 +14,27 @@ use chromiumoxide::cdp::browser_protocol::fetch::{
     self, ContinueRequestParams, EventRequestPaused, FailRequestParams, FulfillRequestParams,
     GetResponseBodyParams, HeaderEntry, RequestPattern, RequestStage,
 };
+use chromiumoxide::cdp::browser_protocol::io;
 use chromiumoxide::cdp::browser_protocol::network::{
     ClearBrowserCookiesParams, ErrorReason, EventLoadingFailed, EventLoadingFinished,
-    EventRequestWillBeSent, Headers, Request, ResourceType, SetBypassServiceWorkerParams,
-    SetCacheDisabledParams, SetExtraHttpHeadersParams,
+    EventRequestWillBeSent, Headers, LoadNetworkResourceOptions, LoadNetworkResourceParams,
+    Request, ResourceType, SetBypassServiceWorkerParams, SetCacheDisabledParams,
+    SetExtraHttpHeadersParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::AddScriptToEvaluateOnNewDocumentParams;
 use chromiumoxide::cdp::browser_protocol::storage::ClearDataForOriginParams;
-use chromiumoxide::page::Page;
+use chromiumoxide::page::{Page, ScreenshotParams};
 use futures::StreamExt;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::task::JoinHandle;
 
 use crate::archive::{
-    ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, origins_of, parse_range, range_reply,
-    request_variant, sha256_hex,
+    ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, RequestRef, origins_of, parse_range,
+    range_reply, request_variant, sha256_hex, strip_query,
 };
+use crate::determinism::page_determinism_js;
+use crate::failure::Failure;
 
 #[derive(Debug, Clone, Default)]
 pub struct BrowserOptions {
@@ -45,56 +50,6 @@ pub struct BrowserOptions {
     pub no_sandbox: bool,
 }
 
-/// Runs before any page script in every document, so values a page makes up in
-/// the browser come out the same in capture and verify and the replica is asked
-/// for what was recorded:
-/// - `Math.random`, `crypto.getRandomValues`, `crypto.randomUUID` draw from a
-///   PRNG with a fixed seed (ids such as `/builder/<random>`);
-/// - `Date` starts at `clock_ms` and runs from there (`?2026-11-5-7-24` cache
-///   busters).
-fn page_determinism_js(clock_ms: i64) -> String {
-    format!("(() => {{ const CLOCK_MS = {clock_ms}; {PAGE_DETERMINISM_JS} }})()")
-}
-
-const PAGE_DETERMINISM_JS: &str = r#"
-  const RealDate = Date;
-  const started = performance.now();
-  const now = () => CLOCK_MS + Math.floor(performance.now() - started);
-  class PinnedDate extends RealDate {
-    constructor(...args) {
-      if (args.length === 0) super(now()); else super(...args);
-    }
-    static now() { return now(); }
-  }
-  globalThis.Date = new Proxy(PinnedDate, {
-    apply: () => new RealDate(now()).toString(),
-  });
-
-  let seed = 0x2545f491;
-  const next = () => {
-    seed = (seed + 0x6d2b79f5) | 0;
-    let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  Math.random = next;
-  const c = globalThis.crypto;
-  if (!c) return;
-  const fill = (arr) => {
-    const bytes = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
-    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(next() * 256);
-    return arr;
-  };
-  c.getRandomValues = fill;
-  if (c.randomUUID) c.randomUUID = () => {
-    const b = fill(new Uint8Array(16));
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
-    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
-  };
-"#;
-
 /// A running browser with one tab.
 pub struct Session {
     browser: Browser,
@@ -108,6 +63,8 @@ pub struct Session {
     /// and were still loading when a settle timed out. Later settles ignore them
     /// instead of waiting the full timeout every time.
     persistent: Mutex<HashSet<String>>,
+    /// URLs of requests that failed to load, until `take_failed` drains them.
+    failed: Arc<Mutex<Vec<String>>>,
 }
 
 /// A request the page is waiting for.
@@ -123,8 +80,14 @@ struct Inflight {
 
 impl Session {
     /// Launches the browser. Every document it loads sees a clock starting at
-    /// `clock_ms` and a fixed random seed (see [`page_determinism_js`]).
-    pub async fn launch(opts: &BrowserOptions, clock_ms: i64) -> Result<Self> {
+    /// `clock_ms` and a fixed random seed (see [`crate::determinism`]).
+    pub async fn launch(opts: &BrowserOptions, clock_ms: Option<i64>) -> Result<Self> {
+        Self::launch_unclassified(opts, clock_ms)
+            .await
+            .context(Failure::BrowserLaunch)
+    }
+
+    async fn launch_unclassified(opts: &BrowserOptions, clock_ms: Option<i64>) -> Result<Self> {
         let executable = match &opts.executable {
             Some(p) => p.clone(),
             None => find_cloakbrowser()?,
@@ -186,6 +149,7 @@ impl Session {
             page,
             inflight: Arc::default(),
             persistent: Mutex::default(),
+            failed: Arc::default(),
         };
         session.track_inflight().await?;
         Ok(session)
@@ -196,6 +160,7 @@ impl Session {
         let mut done = self.page.event_listener::<EventLoadingFinished>().await?;
         let mut failed = self.page.event_listener::<EventLoadingFailed>().await?;
         let inflight = self.inflight.clone();
+        let failed_urls = self.failed.clone();
         self.tasks.push(tokio::spawn(async move {
             loop {
                 // `biased`: the three listeners are separate channels. Events are
@@ -212,7 +177,20 @@ impl Session {
                         (e.request_id.inner().clone(), (!streaming).then_some(request))
                     }
                     Some(e) = done.next() => (e.request_id.inner().clone(), None),
-                    Some(e) = failed.next() => (e.request_id.inner().clone(), None),
+                    Some(e) = failed.next() => {
+                        let id = e.request_id.inner().clone();
+                        let url = inflight
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&id).map(|r| r.url.clone()));
+                        // ERR_ABORTED (a navigation cutting off requests) is not a failure.
+                        if e.canceled != Some(true)
+                            && let (Some(url), Ok(mut list)) = (url, failed_urls.lock())
+                        {
+                            list.push(url);
+                        }
+                        (id, None)
+                    }
                     else => break,
                 };
                 if let Ok(mut map) = inflight.lock() {
@@ -278,7 +256,14 @@ impl Session {
     }
 
     /// Answers every request from the archive; nothing reaches the network.
-    pub async fn replay(&mut self, dir: ArchiveDir, exchanges: Vec<Exchange>) -> Result<Misses> {
+    /// An unrecorded request to a `never_finished` URL (without query) is held
+    /// open, as the live server held it.
+    pub async fn replay(
+        &mut self,
+        dir: ArchiveDir,
+        exchanges: Vec<Exchange>,
+        never_finished: Vec<String>,
+    ) -> Result<Misses> {
         let misses = Misses::default();
         let index = ReplayIndex::new(&exchanges);
         let mut paused = self.page.event_listener::<EventRequestPaused>().await?;
@@ -295,6 +280,7 @@ impl Session {
             exchanges,
             dir,
             misses: misses.clone(),
+            never_finished,
         };
         self.tasks.push(tokio::spawn(async move {
             while let Some(event) = paused.next().await {
@@ -308,14 +294,14 @@ impl Session {
     /// At a timeout, open requests that may stay open by design (long-poll,
     /// streaming) are remembered and ignored from then on; slow ones of a kind
     /// that always finishes are reported and waited for again next time.
-    pub async fn settle(&self, quiet: Duration, max: Duration) {
+    pub async fn settle(&self, quiet: Duration, max: Duration) -> Vec<String> {
         let start = Instant::now();
         let mut idle_since = Instant::now();
         while start.elapsed() < max {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if self.pending().is_empty() {
                 if idle_since.elapsed() >= quiet {
-                    return;
+                    return Vec::new();
                 }
             } else {
                 idle_since = Instant::now();
@@ -337,6 +323,34 @@ impl Session {
                 first.url
             );
         }
+        slow.into_iter().map(|r| r.url).collect()
+    }
+
+    /// URLs (without query) learned as never finishing, sorted.
+    pub fn never_finished(&self) -> Vec<String> {
+        let mut urls: Vec<String> = self
+            .persistent
+            .lock()
+            .map(|p| p.iter().cloned().collect())
+            .unwrap_or_default();
+        urls.sort();
+        urls
+    }
+
+    /// Treats `urls` (without query) as never finishing from the start, so
+    /// settle does not wait for them.
+    pub fn expect_open(&self, urls: &[String]) {
+        if let Ok(mut persistent) = self.persistent.lock() {
+            persistent.extend(urls.iter().cloned());
+        }
+    }
+
+    /// URLs of requests that failed to load since the last call.
+    pub fn take_failed(&self) -> Vec<String> {
+        self.failed
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
     }
 
     /// In-flight requests whose URL is not known to be persistent.
@@ -381,6 +395,26 @@ impl Session {
         result.into_value().context("decode evaluate result")
     }
 
+    /// Loads `url` with `Network.loadNetworkResource` in a helper `about:blank`
+    /// tab of the same browser (same proxy and profile): the page's own
+    /// Content-Security-Policy (`connect-src`) applies to that call in the
+    /// page's frame, a blank tab has none. The tab is closed afterwards.
+    /// Errors when the browser could not load the URL at all.
+    pub async fn load_resource(&self, url: &str) -> Result<Loaded> {
+        let tab = self.browser.new_page("about:blank").await?;
+        let loaded = load_in(&tab, url).await;
+        if let Err(e) = tab.close().await {
+            eprintln!("close helper tab: {e:#}");
+        }
+        loaded
+    }
+
+    /// Full-page PNG of what the page shows now.
+    pub async fn screenshot(&self) -> Result<Vec<u8>> {
+        let params = ScreenshotParams::builder().full_page(true).build();
+        Ok(self.page.screenshot(params).await?)
+    }
+
     pub async fn goto(&self, url: &str) -> Result<()> {
         if let Ok(mut map) = self.inflight.lock() {
             map.clear();
@@ -415,23 +449,143 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    /// A session dropped without `close` (a cancelled MCP tool call) kills the
+    /// browser and waits briefly for it to exit, so it stops writing to the
+    /// temporary profile before `release` deletes it.
+    fn drop(&mut self) {
+        if let Some(child) = self.browser.get_mut_child() {
+            let child = child.as_mut_inner();
+            if matches!(child.try_wait(), Ok(None)) && child.start_kill().is_ok() {
+                for _ in 0..100 {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        self.release();
+    }
+}
+
+/// `Network.loadNetworkResource` of `url` in `page`'s main frame, read to the end.
+async fn load_in(page: &Page, url: &str) -> Result<Loaded> {
+    let frame = page
+        .mainframe()
+        .await?
+        .context("helper tab has no main frame")?;
+    let params = LoadNetworkResourceParams::builder()
+        .frame_id(frame)
+        .url(url)
+        .options(LoadNetworkResourceOptions::new(true, true))
+        .build()
+        .map_err(|e| anyhow!("loadNetworkResource params: {e}"))?;
+    let resource = page.execute(params).await?.result.resource;
+    let (true, Some(stream)) = (resource.success, resource.stream) else {
+        anyhow::bail!(
+            "load failed: {}",
+            resource
+                .net_error_name
+                .unwrap_or_else(|| "no stream".into())
+        );
+    };
+    let mut body = Vec::new();
+    let read: Result<()> = loop {
+        let chunk = match page.execute(io::ReadParams::new(stream.clone())).await {
+            Ok(c) => c.result,
+            Err(e) => break Err(e.into()),
+        };
+        if chunk.base64_encoded.unwrap_or(false) {
+            match BASE64_STANDARD.decode(&chunk.data) {
+                Ok(bytes) => body.extend(bytes),
+                Err(e) => break Err(e.into()),
+            }
+        } else {
+            body.extend(chunk.data.into_bytes());
+        }
+        if chunk.eof {
+            break Ok(());
+        }
+    };
+    let closed = page.execute(io::CloseParams::new(stream)).await;
+    read?;
+    closed?;
+    let headers = resource
+        .headers
+        .and_then(|h| h.inner().as_object().cloned())
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k, v.as_str().map_or_else(|| v.to_string(), str::to_string)))
+        .collect();
+    Ok(Loaded {
+        // HTTP status codes are small integers; CDP sends them as a double.
+        status: resource.http_status_code.map_or(0, |s| s as i64),
+        headers,
+        body,
+    })
+}
+
+/// A response loaded by [`Session::load_resource`].
+#[derive(Debug)]
+pub struct Loaded {
+    pub status: i64,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
 /// Exchanges recorded so far, shared with the recording task.
 #[derive(Debug, Clone, Default)]
-pub struct Recording(Arc<Mutex<Vec<(u64, Exchange)>>>);
+pub struct Recording {
+    exchanges: Arc<Mutex<Vec<(u64, Exchange)>>>,
+    /// Every exchange pushed since the last `take_log`, duplicates included.
+    log: Arc<Mutex<Vec<(u64, RequestRef)>>>,
+}
 
 impl Recording {
     pub fn snapshot(&self) -> Vec<Exchange> {
-        self.0
+        self.exchanges
             .lock()
             .map(|v| v.iter().map(|(_, e)| e.clone()).collect())
             .unwrap_or_default()
     }
     /// Origins of everything recorded so far.
     pub fn origins(&self) -> Vec<String> {
-        self.0
+        self.exchanges
             .lock()
             .map(|v| origins_of(v.iter().map(|(_, e)| e.url.as_str())))
             .unwrap_or_default()
+    }
+    /// Drains the requests of every exchange pushed since the last call, in
+    /// event order, including ones `push` deduplicated out of the archive.
+    pub fn take_log(&self) -> Vec<RequestRef> {
+        let mut log = self
+            .log
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        log.sort_by_key(|(seq, _)| *seq);
+        log.into_iter().map(|(_, r)| r).collect()
+    }
+    /// Records a GET of `url` that wret loaded itself, outside the page's
+    /// traffic (`resource_type` "Other"), after everything recorded so far.
+    pub fn record_external(&self, dir: &ArchiveDir, url: &str, loaded: &Loaded) -> Result<()> {
+        let body = dir.put_body(&loaded.body)?;
+        self.push(
+            u64::MAX,
+            Exchange {
+                method: "GET".into(),
+                url: url.into(),
+                resource_type: "Other".into(),
+                variant: None,
+                request_body: None,
+                request_headers: Vec::new(),
+                status: loaded.status,
+                headers: loaded.headers.clone(),
+                body: Some(body),
+            },
+        );
+        Ok(())
     }
     /// Inserts the exchange at its place in event order (`seq`). Of two equal
     /// exchanges (same request, same response; headers are ignored: `Date` and
@@ -454,7 +608,10 @@ impl Recording {
                 &ex.body,
             )
         };
-        let Ok(mut v) = self.0.lock() else {
+        if let Ok(mut log) = self.log.lock() {
+            log.push((seq, RequestRef::of(&ex)));
+        }
+        let Ok(mut v) = self.exchanges.lock() else {
             return;
         };
         if let Some(at) = v.iter().position(|(_, o)| same(o)) {
@@ -469,7 +626,7 @@ impl Recording {
 }
 
 /// A request the archive could not answer during replay.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct Miss {
     pub method: String,
     pub url: String,
@@ -480,6 +637,9 @@ pub struct Miss {
 pub struct Misses {
     list: Arc<Mutex<Vec<Miss>>>,
     body_differs: Arc<Mutex<usize>>,
+    /// Requests held open because the live site never answered them; kept for
+    /// the whole run (`take` does not drain them).
+    held_open: Arc<Mutex<Vec<Miss>>>,
 }
 
 impl Misses {
@@ -489,11 +649,22 @@ impl Misses {
             .map(|mut v| std::mem::take(&mut *v))
             .unwrap_or_default()
     }
+    /// Requests held open so far, each once, in arrival order.
+    pub fn held_open(&self) -> Vec<Miss> {
+        self.held_open.lock().map(|v| v.clone()).unwrap_or_default()
+    }
     pub fn body_differs(&self) -> usize {
         self.body_differs.lock().map(|n| *n).unwrap_or(0)
     }
     fn push(&self, m: Miss) {
         if let Ok(mut v) = self.list.lock() {
+            v.push(m);
+        }
+    }
+    fn note_held_open(&self, m: Miss) {
+        if let Ok(mut v) = self.held_open.lock()
+            && !v.contains(&m)
+        {
             v.push(m);
         }
     }
@@ -541,6 +712,7 @@ async fn record_one(
         resource_type: format!("{:?}", event.resource_type),
         variant: request_variant(&request_headers(req)),
         request_body,
+        request_headers: request_headers(req),
         status,
         headers: event
             .response_headers
@@ -558,6 +730,8 @@ struct Replayer {
     exchanges: Vec<Exchange>,
     dir: ArchiveDir,
     misses: Misses,
+    /// URLs (without query) the live site never answered during capture.
+    never_finished: Vec<String>,
 }
 
 /// A response to send back to the page.
@@ -591,14 +765,20 @@ impl Replayer {
                 .map(|m| self.full_reply(&self.exchanges[m.index()]))
                 .transpose(),
         };
+        let miss = || Miss {
+            method: req.method.clone(),
+            url: req.url.clone(),
+            resource_type: format!("{:?}", event.resource_type),
+        };
         let sent = match reply {
             Ok(Some(reply)) => fulfill(page, event, reply).await,
+            // Left paused: the page waits on it as it waited on the live server.
+            Ok(None) if held_open(&req.url, &self.never_finished) => {
+                self.misses.note_held_open(miss());
+                Ok(())
+            }
             Ok(None) => {
-                self.misses.push(Miss {
-                    method: req.method.clone(),
-                    url: req.url.clone(),
-                    resource_type: format!("{:?}", event.resource_type),
-                });
+                self.misses.push(miss());
                 fail(page, event).await
             }
             // A reply that cannot be built must still release the request, or the page hangs.
@@ -674,8 +854,10 @@ async fn fail(page: &Page, event: &EventRequestPaused) -> Result<()> {
     Ok(())
 }
 
-fn strip_query(url: &str) -> String {
-    url.split(['?', '#']).next().unwrap_or_default().to_string()
+/// Whether replay holds an unrecorded request to `url` open: the live site
+/// never answered its URL (without query) during capture.
+fn held_open(url: &str, never_finished: &[String]) -> bool {
+    never_finished.contains(&strip_query(url))
 }
 
 fn request_headers(req: &Request) -> Vec<(String, String)> {
@@ -781,6 +963,61 @@ fn find_cloakbrowser() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exchange(url: &str, body: &str) -> Exchange {
+        Exchange {
+            method: "GET".into(),
+            url: url.into(),
+            resource_type: "Fetch".into(),
+            variant: None,
+            request_body: None,
+            request_headers: vec![],
+            status: 200,
+            headers: vec![],
+            body: Some(body.into()),
+        }
+    }
+
+    #[test]
+    fn take_log_keeps_duplicates_in_seq_order() {
+        let rec = Recording::default();
+        rec.push(2, exchange("http://h/a", "x"));
+        rec.push(1, exchange("http://h/b", "y"));
+        rec.push(3, exchange("http://h/a", "x"));
+        let kept: Vec<String> = rec.snapshot().into_iter().map(|e| e.url).collect();
+        assert_eq!(kept, ["http://h/b", "http://h/a"]);
+        let log: Vec<String> = rec.take_log().into_iter().map(|r| r.url).collect();
+        assert_eq!(log, ["http://h/b", "http://h/a", "http://h/a"]);
+        assert!(rec.take_log().is_empty());
+    }
+
+    #[test]
+    fn held_open_matches_never_finished_urls_without_query() {
+        let never = vec!["http://h/poll".to_string()];
+        assert!(held_open("http://h/poll?since=3", &never));
+        assert!(held_open("http://h/poll", &never));
+        assert!(!held_open("http://h/poll2", &never));
+        assert!(!held_open("http://h/other?x=http://h/poll", &never));
+        assert!(!held_open("http://h/poll", &[]));
+    }
+
+    #[test]
+    fn held_open_requests_are_kept_once_and_survive_take() {
+        let misses = Misses::default();
+        let m = |url: &str| Miss {
+            method: "GET".into(),
+            url: url.into(),
+            resource_type: "Fetch".into(),
+        };
+        misses.note_held_open(m("http://h/poll?a=1"));
+        misses.note_held_open(m("http://h/poll?a=1"));
+        misses.note_held_open(m("http://h/poll?a=2"));
+        misses.take();
+        assert_eq!(
+            misses.held_open(),
+            [m("http://h/poll?a=1"), m("http://h/poll?a=2")]
+        );
+    }
 
     #[test]
     fn launch_args_carry_no_dashes_because_chromiumoxide_adds_them() {

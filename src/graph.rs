@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::archive::{normalize_url, sha256_hex};
+use crate::archive::{RequestRef, normalize_url, sha256_hex};
 
 pub type StateId = usize;
 
@@ -24,6 +24,13 @@ pub struct State {
     pub url: String,
     pub title: String,
     pub fingerprint: String,
+    /// Body hashes of what the page showed (filled by capture).
+    #[serde(default)]
+    pub dom: Option<String>,
+    #[serde(default)]
+    pub screenshot: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,11 +40,22 @@ pub struct Edge {
     pub to: StateId,
 }
 
+/// The requests one traversal of an action made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Calls {
+    pub from: Option<StateId>,
+    pub action: Action,
+    pub to: StateId,
+    pub requests: Vec<RequestRef>,
+}
+
 /// States and transitions. State 0 is the root page.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Graph {
     pub states: Vec<State>,
     pub edges: Vec<Edge>,
+    #[serde(default)]
+    pub calls: Vec<Calls>,
 }
 
 impl Graph {
@@ -53,6 +71,9 @@ impl Graph {
             url: normalize_url(url),
             title: title.to_string(),
             fingerprint: fingerprint.to_string(),
+            dom: None,
+            screenshot: None,
+            text: None,
         });
         (id, true)
     }
@@ -63,6 +84,30 @@ impl Graph {
             .iter()
             .find(|s| s.url == url && s.fingerprint == fingerprint)
             .map(|s| s.id)
+    }
+
+    /// Keeps the requests of the first traversal of `(from, action)`; later ones are ignored.
+    pub fn record_calls(
+        &mut self,
+        from: Option<StateId>,
+        action: &Action,
+        to: StateId,
+        requests: Vec<RequestRef>,
+    ) {
+        if self.calls_for(from, action).is_none() {
+            self.calls.push(Calls {
+                from,
+                action: action.clone(),
+                to,
+                requests,
+            });
+        }
+    }
+
+    pub fn calls_for(&self, from: Option<StateId>, action: &Action) -> Option<&Calls> {
+        self.calls
+            .iter()
+            .find(|c| c.from == from && &c.action == action)
     }
 
     pub fn add_edge(&mut self, from: StateId, action: Action, to: StateId) {
@@ -171,6 +216,48 @@ mod tests {
 
     fn nav(u: &str) -> Action {
         Action::Navigate { url: u.into() }
+    }
+
+    fn click(s: &str) -> Action {
+        Action::Click {
+            selector: s.into(),
+            label: s.into(),
+        }
+    }
+
+    fn req(url: &str) -> RequestRef {
+        RequestRef {
+            method: "GET".into(),
+            url: url.into(),
+            variant: None,
+            resource_type: "Fetch".into(),
+            status: 200,
+        }
+    }
+
+    #[test]
+    fn record_calls_first_traversal_wins() {
+        let mut g = Graph::default();
+        g.record_calls(Some(0), &click("a"), 1, vec![req("u1")]);
+        g.record_calls(Some(0), &click("a"), 1, vec![req("u2")]);
+        g.record_calls(None, &nav("https://a/"), 0, vec![req("u3")]);
+        assert_eq!(g.calls.len(), 2);
+        assert_eq!(
+            g.calls_for(Some(0), &click("a"))
+                .map(|c| c.requests.clone()),
+            Some(vec![req("u1")])
+        );
+        assert!(g.calls_for(None, &nav("https://a/")).is_some());
+    }
+
+    #[test]
+    fn old_graph_loads() -> anyhow::Result<()> {
+        let g: Graph = serde_json::from_str(
+            r#"{"states":[{"id":0,"url":"u","title":"t","fingerprint":"f"}],"edges":[]}"#,
+        )?;
+        assert!(g.calls.is_empty());
+        assert_eq!(g.states[0].dom, None);
+        Ok(())
     }
 
     #[test]

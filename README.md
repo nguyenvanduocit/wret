@@ -23,6 +23,10 @@ wret drives a real browser (CloakBrowser, a stealth Chromium build from the
    become path params, and JSON bodies become merged schemas with one example.
 5. **serve**: runs the replica as an HTTP(S) proxy, so any browser, on this
    machine or another one, can open it.
+6. **export** and **inspect**: hand the capture to an AI agent (or a person) as a
+   folder of screens, frontend sources and API docs, or answer one question
+   about it. **mcp** serves every command as an MCP tool, and the repo is a
+   Claude Code plugin whose skill teaches an agent the whole loop.
 
 The replica is **replay-only**: it serves what was recorded. A request that was
 never seen during capture is reported as missing, not invented.
@@ -52,12 +56,16 @@ wret browse archive
 
 # Prove the replica behaves like the recording
 wret verify archive --cases 32
+
+# Hand it to an agent: screens, APIs, sources
+wret export archive out
 ```
 
 `verify` output:
 
 ```
 coverage: 11/11 transitions, 4/4 states
+held open (never finished during capture): GET https://app.example.com/api/poll
 PASS: 32 walks replayed identically
 ```
 
@@ -69,7 +77,79 @@ minimal failing walk from the root:
   1. Click { selector: "#more", label: "Load more" }
 ```
 
-Exit codes: `0` pass, `1` verification failed, `2` error.
+### Machine-readable output and exit codes
+
+Every command takes `--json`: it prints exactly one JSON document on stdout and
+sends logs and progress to stderr. Errors print `{"error": "...", "code": N}`.
+
+| Code | Meaning |
+|---|---|
+| 0 | success |
+| 1 | `verify` found a difference |
+| 2 | usage or unexpected error |
+| 3 | browser could not launch |
+| 4 | archive missing, unreadable, or `format` newer than this wret |
+| 5 | root URL unreachable or outside scope |
+
+clap usage errors, `--help` and `--version` exit 2 without JSON.
+
+### For AI agents: `wret export` and `wret inspect`
+
+```
+wret export archive out          # out: missing, empty, or a previous export (replaced)
+```
+
+writes a folder to explore with file tools:
+
+```
+out/
+  INDEX.md, index.json       screens, APIs, assets, sources, gaps; start here
+  screens/<id>-<slug>/       screen.png, dom.html (after JS), text.md, screen.json (how to reach it, its actions and their requests)
+  api/openapi.json           OpenAPI 3.1, `x-wret-screens` names the screens calling each operation
+  api/flows.md               per user action: from screen → action → to screen: requests
+  api/auth.md                auth headers and cookies, values as recorded
+  api/examples/<op>/         request.json + response.json (bodies cut to --max-example-bytes, default 65536)
+  assets/<host>_<port>/...   every recorded body by URL
+  sources/<host>_<port>/...  original files from the site's source maps
+```
+
+The gaps section lists what capture could not do (skipped clicks, state limit,
+slow or failed requests, excluded pages, missing source maps) and the flag that
+fixes each, plus requests the site never answers (long-poll), which replay holds
+open as expected. For a quick answer without exporting:
+
+```
+wret inspect screens archive
+wret inspect apis archive
+wret inspect gaps archive
+wret inspect body archive https://app.example.com/api/items --max-bytes 32768
+```
+
+Capture also stores which action made which requests, and fetches the source
+maps that scripts and stylesheets reference (`--no-sourcemaps` to skip,
+`--sourcemaps-all` to include third-party ones).
+
+Archives and exports hold headers, cookies and tokens exactly as recorded, with
+no redaction. Keep them local and out of commits.
+
+### MCP server and Claude Code plugin
+
+`wret mcp` serves `capture`, `verify`, `export`, `inspect_screens`,
+`inspect_apis`, `inspect_gaps`, `read_body`, `serve_start` and `serve_stop` over
+stdio. Each tool returns the same JSON as the CLI's `--json`; an error's text
+starts with its class (`BrowserLaunch`, `Archive`, `RootUnreachable`, `Error`).
+`capture` sends a progress notification per new state when the call carries a
+progress token. MCP `capture` and `verify` use CloakBrowser (no `--browser`).
+
+This repository is also a Claude Code plugin: `.claude-plugin/plugin.json`, the
+`wret` skill (`skills/wret/`) and `.mcp.json` (runs `wret mcp`). The plugin ships
+no binary; install wret and CloakBrowser first (see Install), then load it:
+
+```
+claude --plugin-dir /path/to/wret
+```
+
+Ask the agent to capture a site, document its API or rebuild its frontend.
 
 ### Any browser: `wret serve`
 
@@ -97,6 +177,10 @@ Keep `ca.key.pem` private: a browser that trusts `ca.pem` accepts any certificat
 ```
 wret capture https://app.example.com/ --headed --profile-dir ./profile   # log in, then let it explore
 ```
+
+Capture opens the start page and waits: log in in the browser window, then press Enter in the
+terminal to start exploring. The wait happens only when `--headed` and `--profile-dir` are both
+set and stdin is a terminal; scripts, CI and agents start exploring at once.
 
 The profile keeps cookies between runs. Pass the same `--profile-dir` to later runs.
 
@@ -132,15 +216,17 @@ The profile keeps cookies between runs. Pass the same `--profile-dir` to later r
   keeps the profile (your login) untouched.
 - **Settling.** After an action the page counts as settled once the network is
   idle. An XHR, fetch or media request still open when the wait times out
-  (long-poll, streaming) is remembered and ignored afterwards; WebSocket and
+  (long-poll, streaming) is remembered and ignored afterwards, stored in the
+  capture report, and held open in replay like the live site; WebSocket and
   EventSource never count. Pages, scripts, styles, images and fonts still loading
   at the timeout come from a slow server: capture names them and moves on, so
   raise `--settle-max-ms` for heavy sites.
 - **Same randomness, same clock.** Each page starts with a fixed random seed
   (`Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`) and a clock set
   to when the capture started, in capture and in verify. Ids and cache busters a
-  page builds in the browser then match what was recorded. `wret serve` does not
-  inject this, so such URLs miss there.
+  page builds in the browser then match what was recorded. `wret serve` injects the
+  same script into replayed HTML (and removes its Content-Security-Policy, header
+  and meta tag, which only affects the local replica), so such URLs hit there too.
 - **Recording.** Responses are captured at the browser's network layer
   (`Fetch` domain, response stage), so content that JavaScript requests at runtime
   is captured too. The cache and service workers are disabled, and cross-site

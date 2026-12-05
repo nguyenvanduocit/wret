@@ -16,6 +16,15 @@ pub struct Settle {
     pub max: Duration,
 }
 
+impl Default for Settle {
+    fn default() -> Self {
+        Settle {
+            quiet: Duration::from_millis(500),
+            max: Duration::from_secs(10),
+        }
+    }
+}
+
 /// What the page shows right now.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Observation {
@@ -23,7 +32,9 @@ pub struct Observation {
     pub title: String,
     #[serde(skip)]
     pub fingerprint: String,
-    text: String,
+    pub text: String,
+    /// `document.documentElement.outerHTML`.
+    pub dom: String,
 }
 
 /// A candidate action found on the page, before scope filtering.
@@ -56,7 +67,8 @@ impl Candidate {
 const OBSERVE_JS: &str = r#"({
   url: location.href,
   title: document.title,
-  text: document.body ? document.body.innerText : ""
+  text: document.body ? document.body.innerText : "",
+  dom: document.documentElement.outerHTML
 })"#;
 
 /// Visible interactive elements with a CSS path to click them by. Links that
@@ -107,11 +119,26 @@ pub async fn candidates(session: &Session) -> Result<Vec<Candidate>> {
 /// Performs one action and waits for the page to settle. A `Navigate` stands
 /// for opening the URL in a fresh tab: cookies and storage of `clean_origins`
 /// are deleted first, so the result does not depend on earlier actions.
+/// Returns the URLs still loading when a settle timed out.
 pub async fn perform(
     session: &Session,
     action: &Action,
     settle: Settle,
     clean_origins: &[String],
+) -> Result<Vec<String>> {
+    let mut slow = Vec::new();
+    perform_collecting(session, action, settle, clean_origins, &mut slow).await?;
+    Ok(slow)
+}
+
+/// Like [`perform`], but adds slow URLs to `slow` as they are found, so the
+/// ones seen before an error are kept.
+pub async fn perform_collecting(
+    session: &Session,
+    action: &Action,
+    settle: Settle,
+    clean_origins: &[String],
+    slow: &mut Vec<String>,
 ) -> Result<()> {
     match action {
         Action::Navigate { url } => {
@@ -129,8 +156,8 @@ pub async fn perform(
             }
         }
     }
-    session.settle(settle.quiet, settle.max).await;
-    scroll_through(session, settle).await
+    slow.extend(session.settle(settle.quiet, settle.max).await);
+    scroll_through(session, settle, slow).await
 }
 
 /// Scroll steps before giving up on reaching the bottom (infinite feeds never end).
@@ -142,7 +169,7 @@ const SCROLL_STEP_JS: &str = "(() => { window.scrollBy(0, window.innerHeight); \
 /// Scrolls to the bottom one screen at a time, then back to the top, so content
 /// that loads when it scrolls into view (lazy images, infinite lists) is loaded
 /// — the same way in capture and in verify.
-async fn scroll_through(session: &Session, settle: Settle) -> Result<()> {
+async fn scroll_through(session: &Session, settle: Settle, slow: &mut Vec<String>) -> Result<()> {
     for _ in 0..MAX_SCROLL_STEPS {
         let at_bottom: bool = session.eval(SCROLL_STEP_JS).await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -150,7 +177,7 @@ async fn scroll_through(session: &Session, settle: Settle) -> Result<()> {
             break;
         }
     }
-    session.settle(settle.quiet, settle.max).await;
+    slow.extend(session.settle(settle.quiet, settle.max).await);
     let _: bool = session
         .eval("(() => { window.scrollTo(0, 0); return true; })()")
         .await?;

@@ -87,7 +87,7 @@ fn path_item(origins: Option<&BTreeSet<String>>, per_path_servers: bool) -> Valu
 
 /// Replaces id-like segments with `{id}`, `{id2}`, ... Returns the template and
 /// the replaced values in order.
-fn template_path(path: &str) -> (String, Vec<String>) {
+pub(crate) fn template_path(path: &str) -> (String, Vec<String>) {
     let mut ids = Vec::new();
     let segments: Vec<String> = path
         .split('/')
@@ -511,6 +511,7 @@ mod tests {
             resource_type: "Fetch".into(),
             variant: None,
             request_body: None,
+            request_headers: vec![],
             status,
             headers: vec![(
                 "Content-Type".into(),

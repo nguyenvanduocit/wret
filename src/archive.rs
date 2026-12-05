@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use crate::failure::Failure;
 use crate::graph::Graph;
 
 /// One recorded request/response pair.
@@ -26,20 +27,76 @@ pub struct Exchange {
     pub variant: Option<String>,
     /// sha256 of the request body, if the request had one.
     pub request_body: Option<String>,
+    #[serde(default)]
+    pub request_headers: Vec<(String, String)>,
     pub status: i64,
     pub headers: Vec<(String, String)>,
     /// sha256 of the response body; `None` for bodiless responses (redirects, 204).
     pub body: Option<String>,
 }
 
+/// Archive format written by this wret. Archives without a `format` field are format 1.
+pub const FORMAT: u32 = 2;
+
+fn format_1() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Archive {
+    #[serde(default = "format_1")]
+    pub format: u32,
     pub root_url: String,
     /// When the capture started (ms since the Unix epoch). Every document's
     /// clock starts here, in capture and replay alike, so URLs a page builds
     /// from the time (cache busters, date paths) are the ones recorded.
-    pub clock_ms: i64,
+    /// `None` leaves the page clock alone.
+    #[serde(default)]
+    pub clock_ms: Option<i64>,
     pub exchanges: Vec<Exchange>,
+    #[serde(default)]
+    pub report: Option<CaptureReport>,
+}
+
+/// Identifies one recorded exchange without carrying its bodies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequestRef {
+    pub method: String,
+    pub url: String,
+    pub variant: Option<String>,
+    pub resource_type: String,
+    pub status: i64,
+}
+
+impl RequestRef {
+    pub fn of(exchange: &Exchange) -> RequestRef {
+        RequestRef {
+            method: exchange.method.clone(),
+            url: exchange.url.clone(),
+            variant: exchange.variant.clone(),
+            resource_type: exchange.resource_type.clone(),
+            status: exchange.status,
+        }
+    }
+}
+
+/// What a capture left out or struggled with.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CaptureReport {
+    pub skipped_dangerous: usize,
+    pub unreachable: usize,
+    pub hit_state_limit: bool,
+    pub slow: Vec<String>,
+    pub failed: Vec<String>,
+    /// Same-origin links left out by `--include`/`--exclude` or the default
+    /// deny list. Links to other origins are not listed.
+    pub excluded: Vec<String>,
+    pub sourcemaps_missing: Vec<String>,
+    /// Requests that were still open when a settle timed out and may stay open
+    /// by design (long-poll, streams): URLs without query, sorted. Replay holds
+    /// them open instead of reporting them missing.
+    #[serde(default)]
+    pub never_finished: Vec<String>,
 }
 
 /// Content hash used to name body files.
@@ -48,6 +105,11 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// URL without query and fragment: how settle names a request that never finishes.
+pub fn strip_query(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or_default().to_string()
 }
 
 /// URL identity for matching: fragment dropped, query pairs sorted.
@@ -345,7 +407,11 @@ impl ArchiveDir {
         })
     }
 
-    pub fn open(root: &Path) -> Result<Self> {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn open_unclassified(root: &Path) -> Result<Self> {
         let dir = Self {
             root: root.to_path_buf(),
         };
@@ -355,6 +421,10 @@ impl ArchiveDir {
             root.display()
         );
         Ok(dir)
+    }
+
+    pub fn open(root: &Path) -> Result<Self> {
+        Self::open_unclassified(root).context(Failure::Archive)
     }
 
     /// Stores a body and returns its hash. Writing the same content twice is a no-op.
@@ -378,10 +448,18 @@ impl ArchiveDir {
     }
 
     pub fn load(&self) -> Result<(Archive, Graph)> {
-        Ok((
-            read_json(&self.root.join("archive.json"))?,
-            read_json(&self.root.join("graph.json"))?,
-        ))
+        self.load_unclassified().context(Failure::Archive)
+    }
+
+    fn load_unclassified(&self) -> Result<(Archive, Graph)> {
+        let archive: Archive = read_json(&self.root.join("archive.json"))?;
+        if archive.format > FORMAT {
+            anyhow::bail!(
+                "archive format {} is newer than this wret supports ({FORMAT})",
+                archive.format
+            );
+        }
+        Ok((archive, read_json(&self.root.join("graph.json"))?))
     }
 }
 
@@ -406,10 +484,45 @@ mod tests {
             resource_type: "Fetch".into(),
             variant: None,
             request_body: body.map(Into::into),
+            request_headers: vec![],
             status: 200,
             headers: vec![],
             body: Some(resp.into()),
         }
+    }
+
+    #[test]
+    fn loads_pre_format_archive() -> anyhow::Result<()> {
+        let a: Archive =
+            serde_json::from_str(r#"{"root_url":"https://a/","clock_ms":5,"exchanges":[]}"#)?;
+        assert_eq!((a.format, a.clock_ms), (1, Some(5)));
+        let a: Archive = serde_json::from_str(r#"{"root_url":"https://a/","exchanges":[]}"#)?;
+        assert_eq!((a.format, a.clock_ms), (1, None));
+        let e: Exchange = serde_json::from_str(
+            r#"{"method":"GET","url":"u","resource_type":"Fetch","variant":null,
+                "request_body":null,"status":200,"headers":[],"body":null}"#,
+        )?;
+        assert_eq!(e.request_headers, vec![]);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_newer_format() -> anyhow::Result<()> {
+        let tmp = std::env::temp_dir().join(format!("wret-fmt-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp)?;
+        std::fs::write(
+            tmp.join("archive.json"),
+            r#"{"format":3,"root_url":"https://a/","exchanges":[]}"#,
+        )?;
+        std::fs::write(tmp.join("graph.json"), r#"{"states":[],"edges":[]}"#)?;
+        let err = ArchiveDir::open(&tmp)?.load().err();
+        std::fs::remove_dir_all(&tmp)?;
+        let msg = format!(
+            "{:#}",
+            err.ok_or_else(|| anyhow::anyhow!("load succeeded"))?
+        );
+        assert!(msg.contains("format 3"), "{msg}");
+        Ok(())
     }
 
     #[test]

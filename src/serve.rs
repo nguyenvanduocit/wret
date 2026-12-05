@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -31,6 +31,7 @@ use rcgen::{
 };
 use time::{Duration, OffsetDateTime};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
@@ -42,6 +43,7 @@ use crate::archive::{
     ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, parse_range, range_reply,
     request_variant, sha256_hex,
 };
+use crate::determinism::{inject_script, page_determinism_js, strip_csp_meta};
 
 /// The recorded exchanges with their lookup table.
 #[derive(Debug)]
@@ -307,13 +309,70 @@ impl Certs {
 
 /// Everything a connection needs, shared across connection tasks.
 struct Proxy {
+    /// Stdout is taken (`--json` document, MCP transport): request logs go to stderr.
+    logs_to_stderr: bool,
+    /// The capture's clock, for the determinism script injected into HTML.
+    clock_ms: Option<i64>,
     dir: ArchiveDir,
     replica: Replica,
     certs: Certs,
 }
 
-/// Runs the proxy until Ctrl-C.
-pub async fn run(archive: &Path, addr: SocketAddr) -> Result<()> {
+impl Proxy {
+    fn log(&self, line: String) {
+        if self.logs_to_stderr {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    }
+}
+
+/// Port `wret serve` and the MCP `serve_start` tool listen on by default.
+pub const DEFAULT_PORT: u16 = 8899;
+/// Address `wret serve` and the MCP `serve_start` tool listen on by default.
+pub const DEFAULT_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+/// Chromium switches that route a browser through the replica proxy at `proxy`
+/// (the caller adds its own `--user-data-dir`).
+fn chromium_args(proxy: SocketAddr, spki: &str) -> Vec<String> {
+    vec![
+        format!("--proxy-server=http://{proxy}"),
+        "--proxy-bypass-list=<-loopback>".to_string(),
+        format!("--ignore-certificate-errors-spki-list={spki}"),
+    ]
+}
+
+/// Where the proxy listens and how a browser uses it: what `wret serve --json`
+/// prints once and what the MCP `serve_start` tool returns.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Listening {
+    pub listen: String,
+    pub ca_cert: String,
+    pub ca_spki_sha256: String,
+    pub chromium_args: Vec<String>,
+}
+
+/// A proxy accepting connections in the background.
+pub struct Running {
+    pub listening: Listening,
+    /// The archive's root URL and exchange count, for the text banner.
+    root_url: String,
+    exchanges: usize,
+    accept: JoinHandle<Result<()>>,
+}
+
+impl Running {
+    /// Stops accepting connections and frees the port.
+    pub fn stop(self) -> Listening {
+        self.accept.abort();
+        self.listening
+    }
+}
+
+/// Binds `addr` and serves the archive in the background until [`Running::stop`].
+/// `logs_to_stderr`: stdout belongs to someone else, so request logs go to stderr.
+pub async fn start(archive: &Path, addr: SocketAddr, logs_to_stderr: bool) -> Result<Running> {
     let dir = ArchiveDir::open(archive)?;
     let (recorded, _) = dir.load()?;
     let ca = Ca::load_or_create(archive)?;
@@ -322,37 +381,66 @@ pub async fn run(archive: &Path, addr: SocketAddr) -> Result<()> {
         .with_context(|| format!("listen on {addr}"))?;
     let local = listener.local_addr()?;
     let spki = ca.spki_sha256();
-    println!(
-        "serving {} ({} recorded exchanges) as an HTTP proxy on http://{local}",
-        recorded.root_url,
-        recorded.exchanges.len()
-    );
-    println!("CA certificate: {}", ca.cert_path.display());
-    println!("CA SPKI sha256: {spki}");
-    // Chromium honours the SPKI list only with its own --user-data-dir, and sends
-    // localhost traffic past the proxy unless "<-loopback>" is in the bypass list.
-    println!("Chromium:");
-    println!(
-        "  chromium --user-data-dir=$(mktemp -d) --proxy-server=http://{local} --proxy-bypass-list='<-loopback>' --ignore-certificate-errors-spki-list={spki} {}",
-        recorded.root_url
-    );
-    println!(
-        "Other browsers: set the HTTP and HTTPS proxy to {local} and trust {} as a certificate authority.",
-        ca.cert_path.display()
-    );
-    println!("Ctrl-C to stop.");
+    let listening = Listening {
+        listen: local.to_string(),
+        ca_cert: ca.cert_path.display().to_string(),
+        ca_spki_sha256: spki.clone(),
+        chromium_args: chromium_args(local, &spki),
+    };
+    let root_url = recorded.root_url.clone();
+    let exchanges = recorded.exchanges.len();
     let proxy = Arc::new(Proxy {
+        logs_to_stderr,
+        clock_ms: recorded.clock_ms,
         dir,
         replica: Replica::new(recorded.exchanges),
         certs: Certs::new(ca)?,
     });
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                tokio::spawn(serve_plain(proxy.clone(), stream));
-            }
-            _ = tokio::signal::ctrl_c() => return Ok(()),
+    let accept = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await?;
+            tokio::spawn(serve_plain(proxy.clone(), stream));
+        }
+    });
+    Ok(Running {
+        listening,
+        root_url,
+        exchanges,
+        accept,
+    })
+}
+
+/// Runs the proxy until Ctrl-C.
+pub async fn run(archive: &Path, addr: SocketAddr, json: bool) -> Result<()> {
+    let mut running = start(archive, addr, json).await?;
+    let l = &running.listening;
+    if json {
+        println!("{}", serde_json::to_string(l)?);
+    } else {
+        println!(
+            "serving {} ({} recorded exchanges) as an HTTP proxy on http://{}",
+            running.root_url, running.exchanges, l.listen
+        );
+        println!("CA certificate: {}", l.ca_cert);
+        println!("CA SPKI sha256: {}", l.ca_spki_sha256);
+        // Chromium honours the SPKI list only with its own --user-data-dir, and sends
+        // localhost traffic past the proxy unless "<-loopback>" is in the bypass list.
+        println!("Chromium:");
+        println!(
+            "  chromium --user-data-dir=$(mktemp -d) --proxy-server=http://{} --proxy-bypass-list='<-loopback>' --ignore-certificate-errors-spki-list={} {}",
+            l.listen, l.ca_spki_sha256, running.root_url
+        );
+        println!(
+            "Other browsers: set the HTTP and HTTPS proxy to {} and trust {} as a certificate authority.",
+            l.listen, l.ca_cert
+        );
+        println!("Ctrl-C to stop.");
+    }
+    tokio::select! {
+        accepted = &mut running.accept => accepted.context("proxy task")?,
+        _ = tokio::signal::ctrl_c() => {
+            running.stop();
+            Ok(())
         }
     }
 }
@@ -468,7 +556,7 @@ async fn answer(
         for ex in proxy.replica.candidates(lookup_method, url, &headers) {
             let Some(hash) = &ex.body else { continue };
             if let Some(part) = range_reply(range, ex, &proxy.dir.body(hash)?) {
-                println!("206 {method} {url}");
+                proxy.log(format!("206 {method} {url}"));
                 return build_response(
                     StatusCode::PARTIAL_CONTENT,
                     &response_headers(&part.headers),
@@ -480,7 +568,7 @@ async fn answer(
     }
     match proxy.replica.answer(lookup_method, url, &headers, body_sha) {
         Answer::Miss => {
-            println!("MISS {method} {url}");
+            proxy.log(format!("MISS {method} {url}"));
             let mut resp = text(
                 StatusCode::NOT_FOUND,
                 &format!("not recorded: {method} {url}\n"),
@@ -499,14 +587,46 @@ async fn answer(
                 Match::Exact(_) => "",
                 Match::BodyDiffers(_) => " (request body differs, served the first recording)",
             };
-            println!("{status} {method} {url}{note}");
+            proxy.log(format!("{status} {method} {url}{note}"));
             let bytes = match &body {
                 Some(hash) => proxy.dir.body(hash)?,
                 None => Vec::new(),
             };
+            let (headers, bytes) = if is_html(&headers) {
+                replayed_html(headers, &bytes, &page_determinism_js(proxy.clock_ms))
+            } else {
+                (headers, bytes)
+            };
             build_response(StatusCode::from_u16(status)?, &headers, bytes, url)
         }
     }
+}
+
+fn is_html(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type")
+            && v.trim_start()
+                .get(..9)
+                .is_some_and(|p| p.eq_ignore_ascii_case("text/html"))
+    })
+}
+
+/// A replayed HTML page runs the determinism script first, as in a replay browser,
+/// so ids and dates it builds match the recording. Its CSP (header and meta) goes:
+/// the injected inline script would be blocked by it, and the replica is local.
+fn replayed_html(
+    headers: Vec<(String, String)>,
+    html: &[u8],
+    script: &str,
+) -> (Vec<(String, String)>, Vec<u8>) {
+    let headers = headers
+        .into_iter()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("content-security-policy")
+                && !k.eq_ignore_ascii_case("content-security-policy-report-only")
+        })
+        .collect();
+    (headers, inject_script(&strip_csp_meta(html), script))
 }
 
 fn build_response(
@@ -545,6 +665,20 @@ fn text(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn chromium_args_route_through_the_proxy() {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8899));
+        let args = super::chromium_args(addr, "abc=");
+        assert_eq!(
+            args,
+            [
+                "--proxy-server=http://127.0.0.1:8899",
+                "--proxy-bypass-list=<-loopback>",
+                "--ignore-certificate-errors-spki-list=abc=",
+            ]
+        );
+    }
+
     fn exchange(method: &str, url: &str, status: i64, headers: &[(&str, &str)]) -> Exchange {
         Exchange {
             method: method.into(),
@@ -552,6 +686,7 @@ mod tests {
             resource_type: "Document".into(),
             variant: None,
             request_body: None,
+            request_headers: vec![],
             status,
             headers: headers
                 .iter()
@@ -621,6 +756,44 @@ mod tests {
                 ("Location".to_string(), "/next".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn html_replies_get_the_script_and_lose_csp() {
+        let headers = vec![
+            (
+                "Content-Type".to_string(),
+                "Text/HTML; charset=utf-8".to_string(),
+            ),
+            (
+                "Content-Security-Policy".to_string(),
+                "connect-src 'self'".to_string(),
+            ),
+            (
+                "content-security-policy-report-only".to_string(),
+                "x".to_string(),
+            ),
+            ("x-keep".to_string(), "1".to_string()),
+        ];
+        assert!(is_html(&headers));
+        let (headers, html) = replayed_html(
+            headers,
+            br#"<head><meta http-equiv="Content-Security-Policy" content="a"></head>"#,
+            "S",
+        );
+        assert_eq!(
+            headers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["Content-Type", "x-keep"]
+        );
+        assert_eq!(html, b"<head><script>S</script></head>");
+        assert!(!is_html(&[(
+            "content-type".to_string(),
+            "application/json".to_string()
+        )]));
+        assert!(is_html(&[(
+            "content-type".to_string(),
+            "text/html".to_string()
+        )]));
     }
 
     #[test]

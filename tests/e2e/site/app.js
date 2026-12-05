@@ -27,3 +27,5 @@ new IntersectionObserver(async (entries, obs) => {
   const j = await (await fetch('/more.json')).json();
   document.getElementById('lazy').textContent = 'Lazy section: ' + j.text;
 }).observe(document.getElementById('lazy'));
+
+//# sourceMappingURL=app.js.map

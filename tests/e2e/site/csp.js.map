@@ -1,0 +1,1 @@
+{"version":3,"file":"csp.js","sources":["webpack://app/src/csp.ts"],"sourcesContent":["// original csp source\nexport const csp = document.getElementById('csp');\n"],"names":[],"mappings":""}

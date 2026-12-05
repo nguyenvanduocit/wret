@@ -1,0 +1,12 @@
+<!doctype html>
+<html>
+<head><title>wret e2e rand</title></head>
+<body>
+<p id="rand">pending</p>
+<script>
+  fetch('/r/' + crypto.randomUUID() + '.json')
+    .then((r) => r.json())
+    .then(() => { document.getElementById('rand').textContent = 'loaded'; });
+</script>
+</body>
+</html>

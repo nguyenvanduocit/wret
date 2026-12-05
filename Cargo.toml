@@ -1,6 +1,6 @@
 [package]
 name = "wret"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2024"
 description = "Website Reverse Engineering Toolkit: capture any website with a real browser, replay it offline, verify the replica behaves like the recording"
 license = "MIT"
@@ -14,9 +14,11 @@ futures = "0.3"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+percent-encoding = "2"
 proptest = "1"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs", "x509-parser"] }
 regex = "1"
+rmcp = { version = "3.12.1", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
