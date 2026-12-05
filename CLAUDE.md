@@ -41,8 +41,18 @@ Functional core (pure, unit-tested) vs imperative shell (browser I/O):
 | `src/capture.rs` | breadth-first exploration that builds the state graph |
 | `src/verify.rs` | proptest property over random walks; coverage report |
 | `src/serve.rs` | `wret serve`: HTTP forward proxy with TLS interception (per-archive CA, per-host leaf certs); pure core `Replica::answer`, `response_headers`, `target_url` |
+| `src/export.rs` | core + `write` shell: `wret export` folder (`asset_path` URL → file, `index`, `index_md`, `flows_md`, `auth_md`, `annotate_screens` for `x-wret-screens`, gaps with the flag that fixes each) |
+| `src/inspect.rs` | `wret inspect`: screens, apis, gaps from `export::index`; `read_body` picks the same asset and path as export |
+| `src/sourcemap.rs` | core: a script's or stylesheet's map URL (header, comment, `data:`), unpack `sourcesContent` into files |
+| `src/determinism.rs` | core: `page_determinism_js` (fixed seed, pinned clock), `inject_script` and `strip_csp_meta` for `serve` |
+| `src/failure.rs` | `Failure` classes attached as error context; `exit_code` maps them to 3/4/5, anything else 2 |
 | `src/mcp.rs` | `wret mcp`: rmcp stdio server; each tool calls the CLI command's function and returns its `--json` document; errors start with the failure class |
-| `src/main.rs` | clap CLI: `capture`, `browse`, `verify`, `apis [--openapi FILE]`, `serve` |
+| `src/main.rs` | clap CLI: `capture`, `browse`, `verify`, `apis [--openapi FILE]`, `inspect`, `serve`, `export`, `mcp`; global `--json`; exit code from `failure::exit_code` |
+
+The repo is also a Claude Code plugin: `.claude-plugin/plugin.json`, `.mcp.json`
+(runs `wret mcp`), `skills/wret/SKILL.md` (the agent's loop, exit codes, gap → flag)
+and `skills/wret/reference.md` (export layout, JSON shapes, recipes). When a command,
+flag, JSON field or gap string changes, update the skill in the same commit.
 
 Decisions to keep:
 
@@ -63,9 +73,23 @@ Decisions to keep:
   must not hold up the rest), and a sequence number taken on arrival keeps the
   archive in event order: that order decides which response replay serves first.
 - Every document gets a fixed random seed and a clock starting at the capture's
-  `clock_ms` (`browser::page_determinism_js`), in capture and verify alike: pages
-  build URLs from `crypto.getRandomValues` ids and `Date` cache busters.
+  `clock_ms` (`determinism::page_determinism_js`), in capture and verify alike: pages
+  build URLs from `crypto.getRandomValues` ids and `Date` cache busters. `serve`
+  inserts the same script into replayed HTML and strips its Content-Security-Policy.
 - Settle learns a request as "never finishes" only when its kind can stay open
   (XHR, fetch, media). Documents, scripts, styles, images and fonts always finish;
   one still loading at the timeout is a slow server, reported and waited for again.
+- The requests each UI action made are stored beside the edges in `Graph.calls`
+  (keyed by from-state and action); the first traversal wins, later repeats of the
+  same action are not recorded again.
+- `archive::FORMAT` is 2 and written into `archive.json`; an archive without
+  `format` loads as 1. New archive fields are `#[serde(default)]`. An archive with
+  a newer `format` fails as `Failure::Archive` (exit 4).
+- Source maps are fetched from inside the page so the recording picks them up; a
+  map the page cannot fetch (its CSP blocks both in-page paths) is loaded with
+  `Network.loadNetworkResource` in a helper `about:blank` tab of the same browser.
+- No redaction anywhere: archive, export, inspect and MCP hold headers, cookies and
+  tokens exactly as recorded (owner's decision; fidelity wins).
+- `--json` prints exactly one JSON document on stdout; every log line goes to
+  stderr. `wret mcp` relies on this, since stdout is its transport.
 - Clippy denies `unwrap_used`, `expect_used`, `panic`; `unsafe_code` is forbidden.

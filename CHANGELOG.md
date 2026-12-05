@@ -20,6 +20,15 @@ Added:
 * replay serves HTTP Range requests from recorded bodies and never leaves a request hanging
 * verify walks every recorded transition once before the random walks, clears cookies and storage on every navigation, and reports a failure up to the failing step
 * end-to-end test (`tests/e2e/run.sh`) and CI job
+* capture records which UI action made which requests, the DOM, visible text and a screenshot of every state, request headers, and a report of what it could not do (skipped clicks, state limit, slow, failed and excluded URLs, missing source maps)
+* capture fetches the source maps that scripts and stylesheets reference (`--no-sourcemaps`, `--sourcemaps-all`), also when the page's CSP blocks them
+* `wret export <ARCHIVE> <OUT>`: a folder for AI agents: `INDEX.md`/`index.json`, one folder per screen (`screen.png`, `dom.html`, `text.md`, `screen.json`), `api/openapi.json` with `x-wret-screens`, `api/flows.md`, `api/auth.md`, `api/examples/`, every body under `assets/`, original files from source maps under `sources/`, and gaps with the flag that closes each
+* `wret inspect screens|apis|gaps|body`: quick answers about an archive without a full export
+* global `--json` (one JSON document on stdout, logs on stderr) and exit codes that name the failure: 1 verify difference, 2 usage or unexpected, 3 browser launch, 4 archive missing/unreadable/newer format, 5 root URL unreachable or out of scope
+* archive `format` version (2); a newer archive is refused with exit 4, archives without it still load
+* `wret serve` injects the fixed random seed and capture clock into replayed HTML and removes its Content-Security-Policy, so random-id and cache-buster URLs hit offline
+* `wret mcp`: capture, verify, export, inspect_screens, inspect_apis, inspect_gaps, read_body, serve_start and serve_stop as MCP tools over stdio, with progress notifications during capture
+* Claude Code plugin in the repo (`claude --plugin-dir <repo>`): the `wret` skill teaches an agent to capture, close gaps, verify, export and answer from the export; `.mcp.json` runs `wret mcp`
 
 Fixed:
 
