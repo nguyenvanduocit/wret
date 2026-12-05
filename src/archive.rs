@@ -107,6 +107,11 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// URL without query and fragment: how settle names a request that never finishes.
+pub fn strip_query(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or_default().to_string()
+}
+
 /// URL identity for matching: fragment dropped, query pairs sorted.
 pub fn normalize_url(raw: &str) -> String {
     let Ok(mut url) = Url::parse(raw) else {

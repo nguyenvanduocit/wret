@@ -518,6 +518,12 @@ async fn verify(args: VerifyArgs, json: bool) -> Result<ExitCode> {
             println!("  {} {} ({})", m.method, m.url, m.resource_type);
         }
     }
+    for m in &r.held_open {
+        println!(
+            "held open (never finished during capture): {} {}",
+            m.method, m.url
+        );
+    }
     match r.failure {
         None => {
             println!("PASS: {} walks replayed identically", args.cases);

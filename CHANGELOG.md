@@ -33,7 +33,7 @@ Added:
 Fixed:
 
 * `wret capture --headed --profile-dir` explored before the user could log in: when stdin is a terminal it now opens the start page and waits for Enter (never in scripts, CI or MCP)
-* verify failed on sites with a long-poll request the server never answers during capture: such requests are now stored in the capture report (`never_finished`, gap `never_finished`) and held open in replay like the live site
+* verify failed on sites with a long-poll request the server never answers during capture: such requests are now stored in the capture report (`never_finished`, gap `never_finished`) and held open in replay like the live site, listed in verify's `held_open`; a request recorded after the settle timeout gets no gap
 * pages that build URLs from random ids or the clock (`/builder/<id>`, `?2026-11-5-7-24`) missed in replay: every document now gets a fixed random seed and the capture's clock
 * on media-heavy sites, slow images and scripts were taken for never-ending requests and later skipped, and one large video held up recording of everything behind it, so resources were lost
 * browser flags were passed with a doubled `--` and ignored by Chromium (`--proxy`, `--user-agent`, CloakBrowser `--fingerprint`)

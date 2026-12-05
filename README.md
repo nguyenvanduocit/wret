@@ -65,6 +65,7 @@ wret export archive out
 
 ```
 coverage: 11/11 transitions, 4/4 states
+held open (never finished during capture): GET https://app.example.com/api/poll
 PASS: 32 walks replayed identically
 ```
 

@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::archive::{Archive, ArchiveDir, Exchange, sha256_hex};
+use crate::archive::{Archive, ArchiveDir, Exchange, sha256_hex, strip_query};
 use crate::graph::{Action, Graph, State, StateId};
 use crate::openapi::{build_spec, template_path};
 use crate::sourcemap;
@@ -502,7 +502,14 @@ fn gaps(archive: &Archive, graph: &Graph) -> Vec<Gap> {
                 gaps.push(gap(kind, listed(what, urls), fix));
             }
         }
-        for url in &r.never_finished {
+        // Recording runs per response, so a request still open at the settle
+        // timeout may have finished and been recorded later: no gap for it.
+        let recorded: HashSet<String> = archive
+            .exchanges
+            .iter()
+            .map(|e| strip_query(&e.url))
+            .collect();
+        for url in r.never_finished.iter().filter(|u| !recorded.contains(*u)) {
             gaps.push(gap(
                 "never_finished",
                 url.clone(),
@@ -1350,6 +1357,26 @@ mod tests {
                 ("never_finished".into(), "https://a.com/sse".into(), fix),
             ]
         );
+    }
+
+    #[test]
+    fn never_finished_url_recorded_late_is_no_gap() {
+        let archive = Archive {
+            format: crate::archive::FORMAT,
+            root_url: "https://a.com/".into(),
+            clock_ms: None,
+            exchanges: vec![ex("GET", "https://a.com/slow?n=1", "Fetch", "s")],
+            report: Some(CaptureReport {
+                never_finished: vec!["https://a.com/poll".into(), "https://a.com/slow".into()],
+                ..CaptureReport::default()
+            }),
+        };
+        let got: Vec<String> = gaps(&archive, &Graph::default())
+            .into_iter()
+            .filter(|g| g.kind == "never_finished")
+            .map(|g| g.detail)
+            .collect();
+        assert_eq!(got, ["https://a.com/poll"]);
     }
 
     #[test]

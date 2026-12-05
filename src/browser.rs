@@ -31,7 +31,7 @@ use tokio::task::JoinHandle;
 
 use crate::archive::{
     ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, RequestRef, origins_of, parse_range,
-    range_reply, request_variant, sha256_hex,
+    range_reply, request_variant, sha256_hex, strip_query,
 };
 use crate::determinism::page_determinism_js;
 use crate::failure::Failure;
@@ -637,6 +637,9 @@ pub struct Miss {
 pub struct Misses {
     list: Arc<Mutex<Vec<Miss>>>,
     body_differs: Arc<Mutex<usize>>,
+    /// Requests held open because the live site never answered them; kept for
+    /// the whole run (`take` does not drain them).
+    held_open: Arc<Mutex<Vec<Miss>>>,
 }
 
 impl Misses {
@@ -646,11 +649,22 @@ impl Misses {
             .map(|mut v| std::mem::take(&mut *v))
             .unwrap_or_default()
     }
+    /// Requests held open so far, each once, in arrival order.
+    pub fn held_open(&self) -> Vec<Miss> {
+        self.held_open.lock().map(|v| v.clone()).unwrap_or_default()
+    }
     pub fn body_differs(&self) -> usize {
         self.body_differs.lock().map(|n| *n).unwrap_or(0)
     }
     fn push(&self, m: Miss) {
         if let Ok(mut v) = self.list.lock() {
+            v.push(m);
+        }
+    }
+    fn note_held_open(&self, m: Miss) {
+        if let Ok(mut v) = self.held_open.lock()
+            && !v.contains(&m)
+        {
             v.push(m);
         }
     }
@@ -751,16 +765,20 @@ impl Replayer {
                 .map(|m| self.full_reply(&self.exchanges[m.index()]))
                 .transpose(),
         };
+        let miss = || Miss {
+            method: req.method.clone(),
+            url: req.url.clone(),
+            resource_type: format!("{:?}", event.resource_type),
+        };
         let sent = match reply {
             Ok(Some(reply)) => fulfill(page, event, reply).await,
             // Left paused: the page waits on it as it waited on the live server.
-            Ok(None) if held_open(&req.url, &self.never_finished) => Ok(()),
+            Ok(None) if held_open(&req.url, &self.never_finished) => {
+                self.misses.note_held_open(miss());
+                Ok(())
+            }
             Ok(None) => {
-                self.misses.push(Miss {
-                    method: req.method.clone(),
-                    url: req.url.clone(),
-                    resource_type: format!("{:?}", event.resource_type),
-                });
+                self.misses.push(miss());
                 fail(page, event).await
             }
             // A reply that cannot be built must still release the request, or the page hangs.
@@ -840,10 +858,6 @@ async fn fail(page: &Page, event: &EventRequestPaused) -> Result<()> {
 /// never answered its URL (without query) during capture.
 fn held_open(url: &str, never_finished: &[String]) -> bool {
     never_finished.contains(&strip_query(url))
-}
-
-fn strip_query(url: &str) -> String {
-    url.split(['?', '#']).next().unwrap_or_default().to_string()
 }
 
 fn request_headers(req: &Request) -> Vec<(String, String)> {
@@ -985,6 +999,24 @@ mod tests {
         assert!(!held_open("http://h/poll2", &never));
         assert!(!held_open("http://h/other?x=http://h/poll", &never));
         assert!(!held_open("http://h/poll", &[]));
+    }
+
+    #[test]
+    fn held_open_requests_are_kept_once_and_survive_take() {
+        let misses = Misses::default();
+        let m = |url: &str| Miss {
+            method: "GET".into(),
+            url: url.into(),
+            resource_type: "Fetch".into(),
+        };
+        misses.note_held_open(m("http://h/poll?a=1"));
+        misses.note_held_open(m("http://h/poll?a=1"));
+        misses.note_held_open(m("http://h/poll?a=2"));
+        misses.take();
+        assert_eq!(
+            misses.held_open(),
+            [m("http://h/poll?a=1"), m("http://h/poll?a=2")]
+        );
     }
 
     #[test]

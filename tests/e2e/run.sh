@@ -221,17 +221,21 @@ stop_servers
 curl -sf "http://127.0.0.1:$port/" >/dev/null && fail "fixture server still up"
 
 echo "== verify (site offline)"
-"$wret" verify "$work/archive" --cases 12 "${browser_args[@]}" || fail "verify should pass"
+"$wret" verify "$work/archive" --cases 12 "${browser_args[@]}" | tee "$work/verify.txt" || fail "verify should pass"
+grep -q "held open (never finished during capture): GET http://127.0.0.1:$port/poll" "$work/verify.txt" \
+  || fail "verify did not print /poll as held open"
 
 echo "== verify --json (site offline)"
 "$wret" verify "$work/archive" --cases 4 --json "${browser_args[@]}" > "$work/verify.json" 2>/dev/null \
   || fail "verify --json should exit 0 on a good archive"
-python3 - "$work/verify.json" <<'EOF3'
+python3 - "$work/verify.json" "http://127.0.0.1:$port/poll" <<'EOF3'
 import json, sys
 r = json.load(open(sys.argv[1]))
 if r["failure"] is not None:
     sys.exit(f"verify --json reported a failure: {r['failure']}")
-print("verify --json: one document, failure is null")
+if not any(m["url"].split("?")[0] == sys.argv[2] for m in r["held_open"]):
+    sys.exit(f"{sys.argv[2]} not in verify --json held_open: {r['held_open']}")
+print("verify --json: one document, failure is null, /poll held open")
 EOF3
 code=0
 "$wret" inspect screens "$work/nonexistent" --json > "$work/err.json" || code=$?

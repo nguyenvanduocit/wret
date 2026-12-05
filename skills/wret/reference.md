@@ -74,6 +74,7 @@ links to other origins are never explored and not listed.
   "states_covered": 6,
   "failure": null,
   "minor_misses": [],
+  "held_open": [],
   "body_differs": 0
 }
 ```
@@ -89,6 +90,10 @@ On a difference (exit 1):
 ```
 
 An action is `{"kind": "click", "selector", "label"}` or `{"kind": "navigate", "url"}`.
+`held_open` lists requests (`{method, url, resource_type}`, each once) replay held
+open because the live site never answered them during capture (`never_finished`);
+they are expected and never fail verify. The text output prints each as
+`held open (never finished during capture): METHOD URL`.
 `body_differs` counts requests answered with the first recording because only
 their request body differed (timestamps, nonces).
 

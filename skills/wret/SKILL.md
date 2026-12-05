@@ -107,12 +107,12 @@ wret verify <archive> --json            # exit 0 PASS, 1 difference
 ```
 
 The report has `edges_covered`/`edges_total`, `states_covered`/`states_total`,
-`failure` (`null` on PASS, else `{actions, reason}`: the minimal failing walk) and
-`minor_misses` (images, fonts, media not in the archive). On FAIL, recapture with
-the flag the reason points to (a slow resource → `--settle-max-ms`) and verify
-again. Stop after two attempts that fail the same way and tell the user why.
-A long-poll request the server never answered during capture is held open in
-verify, as the live site held it (gap `never_finished`).
+`failure` (`null` on PASS, else `{actions, reason}`: the minimal failing walk),
+`minor_misses` (images, fonts, media not in the archive) and `held_open` (long-poll
+requests the live site never answered during capture, gap `never_finished`; replay
+holds them open the same way, which is expected and never fails verify). On FAIL,
+recapture with the flag the reason points to (a slow resource → `--settle-max-ms`)
+and verify again. Stop after two attempts that fail the same way and tell the user why.
 
 ### 4. Export, then start from INDEX.md
 

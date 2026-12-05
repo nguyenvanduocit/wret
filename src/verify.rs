@@ -51,6 +51,9 @@ pub struct Report {
     #[serde(serialize_with = "serialize_failure")]
     pub failure: Option<(Vec<Action>, String)>,
     pub minor_misses: Vec<Miss>,
+    /// Requests held open in replay because the live site never answered them
+    /// during capture. Expected; they do not fail verify.
+    pub held_open: Vec<Miss>,
     pub body_differs: usize,
 }
 
@@ -112,6 +115,8 @@ pub async fn run(archive: &Path, browser: &BrowserOptions, params: Params) -> Re
         .map_err(|_| anyhow!("coverage lock poisoned"))?;
     let mut minor_misses = cov.minor_misses.iter().cloned().collect::<Vec<_>>();
     minor_misses.sort_by(|a, b| a.url.cmp(&b.url));
+    let mut held_open = misses.held_open();
+    held_open.sort_by(|a, b| a.url.cmp(&b.url));
     Ok(Report {
         edges_total: graph.edges.len(),
         edges_covered: cov.edges.len(),
@@ -119,6 +124,7 @@ pub async fn run(archive: &Path, browser: &BrowserOptions, params: Params) -> Re
         states_covered: cov.states.len(),
         failure,
         minor_misses,
+        held_open,
         body_differs: misses.body_differs(),
     })
 }
@@ -286,6 +292,11 @@ mod tests {
             states_covered: 2,
             failure,
             minor_misses: Vec::new(),
+            held_open: vec![Miss {
+                method: "GET".into(),
+                url: "http://a/poll".into(),
+                resource_type: "Fetch".into(),
+            }],
             body_differs: 0,
         }
     }
@@ -302,6 +313,7 @@ mod tests {
         assert_eq!(v["failure"]["reason"], "page differs");
         assert_eq!(v["failure"]["actions"][0]["kind"], "navigate");
         assert!(serde_json::to_value(report(None))?["failure"].is_null());
+        assert_eq!(v["held_open"][0]["url"], "http://a/poll");
         Ok(())
     }
 }
