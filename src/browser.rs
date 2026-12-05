@@ -422,6 +422,26 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    /// A session dropped without `close` (a cancelled MCP tool call) kills the
+    /// browser and waits briefly for it to exit, so it stops writing to the
+    /// temporary profile before `release` deletes it.
+    fn drop(&mut self) {
+        if let Some(child) = self.browser.get_mut_child() {
+            let child = child.as_mut_inner();
+            if matches!(child.try_wait(), Ok(None)) && child.start_kill().is_ok() {
+                for _ in 0..100 {
+                    if !matches!(child.try_wait(), Ok(None)) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        self.release();
+    }
+}
+
 /// `Network.loadNetworkResource` of `url` in `page`'s main frame, read to the end.
 async fn load_in(page: &Page, url: &str) -> Result<Loaded> {
     let frame = page
