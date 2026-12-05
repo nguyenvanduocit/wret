@@ -33,6 +33,7 @@ use crate::archive::{
     ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, RequestRef, origins_of, parse_range,
     range_reply, request_variant, sha256_hex,
 };
+use crate::determinism::page_determinism_js;
 use crate::failure::Failure;
 
 #[derive(Debug, Clone, Default)]
@@ -48,59 +49,6 @@ pub struct BrowserOptions {
     /// Run Chromium without its sandbox (CI containers that forbid user namespaces).
     pub no_sandbox: bool,
 }
-
-/// Runs before any page script in every document, so values a page makes up in
-/// the browser come out the same in capture and verify and the replica is asked
-/// for what was recorded:
-/// - `Math.random`, `crypto.getRandomValues`, `crypto.randomUUID` draw from a
-///   PRNG with a fixed seed (ids such as `/builder/<random>`);
-/// - `Date` starts at `clock_ms` and runs from there (`?2026-11-5-7-24` cache
-///   busters); with `None` the real `Date` stays untouched.
-fn page_determinism_js(clock_ms: Option<i64>) -> String {
-    let clock = clock_ms.map_or("null".to_string(), |ms| ms.to_string());
-    format!("(() => {{ const CLOCK_MS = {clock}; {PAGE_DETERMINISM_JS} }})()")
-}
-
-const PAGE_DETERMINISM_JS: &str = r#"
-  if (CLOCK_MS !== null) {
-    const RealDate = Date;
-    const started = performance.now();
-    const now = () => CLOCK_MS + Math.floor(performance.now() - started);
-    class PinnedDate extends RealDate {
-      constructor(...args) {
-        if (args.length === 0) super(now()); else super(...args);
-      }
-      static now() { return now(); }
-    }
-    globalThis.Date = new Proxy(PinnedDate, {
-      apply: () => new RealDate(now()).toString(),
-    });
-  }
-
-  let seed = 0x2545f491;
-  const next = () => {
-    seed = (seed + 0x6d2b79f5) | 0;
-    let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  Math.random = next;
-  const c = globalThis.crypto;
-  if (!c) return;
-  const fill = (arr) => {
-    const bytes = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
-    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(next() * 256);
-    return arr;
-  };
-  c.getRandomValues = fill;
-  if (c.randomUUID) c.randomUUID = () => {
-    const b = fill(new Uint8Array(16));
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
-    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
-  };
-"#;
 
 /// A running browser with one tab.
 pub struct Session {
@@ -132,7 +80,7 @@ struct Inflight {
 
 impl Session {
     /// Launches the browser. Every document it loads sees a clock starting at
-    /// `clock_ms` and a fixed random seed (see [`page_determinism_js`]).
+    /// `clock_ms` and a fixed random seed (see [`crate::determinism`]).
     pub async fn launch(opts: &BrowserOptions, clock_ms: Option<i64>) -> Result<Self> {
         Self::launch_unclassified(opts, clock_ms)
             .await

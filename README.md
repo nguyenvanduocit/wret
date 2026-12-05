@@ -139,8 +139,9 @@ The profile keeps cookies between runs. Pass the same `--profile-dir` to later r
 - **Same randomness, same clock.** Each page starts with a fixed random seed
   (`Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`) and a clock set
   to when the capture started, in capture and in verify. Ids and cache busters a
-  page builds in the browser then match what was recorded. `wret serve` does not
-  inject this, so such URLs miss there.
+  page builds in the browser then match what was recorded. `wret serve` injects the
+  same script into replayed HTML (and removes its Content-Security-Policy, header
+  and meta tag, which only affects the local replica), so such URLs hit there too.
 - **Recording.** Responses are captured at the browser's network layer
   (`Fetch` domain, response stage), so content that JavaScript requests at runtime
   is captured too. The cache and service workers are disabled, and cross-site

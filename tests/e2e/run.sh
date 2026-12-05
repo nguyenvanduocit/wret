@@ -44,6 +44,9 @@ urls = {x["url"].split("/", 3)[3] for x in json.load(open(sys.argv[1]))["exchang
 need = {"bottom.png": "lazy image below the fold", "more.json": "content loaded on scroll",
         "frame.js": "cross-site iframe subresource", "data.txt": "range request",
         "app.js.map": "source map (in-page fetch)", "csp.js.map": "source map the CSP blocks"}
+rand = [u for u in urls if u.startswith("r/") and u.endswith(".json")]
+if not rand:
+    sys.exit("missing from archive: /r/<uuid>.json (rand.html did not run)")
 missing = [f"{k} ({v})" for k, v in need.items() if k not in urls]
 if missing:
     sys.exit("missing from archive: " + ", ".join(missing))
@@ -95,6 +98,17 @@ grep -q 'original csp source' "$csp_src" 2>/dev/null || fail "$csp_src lacks the
 grep -q "source map recorded (loadNetworkResource, 200): http://localhost:$((port + 1))/csp.js.map" "$work/capture.log" \
   || fail "csp.js.map was not recorded through loadNetworkResource"
 echo "original sources unpacked from app.js.map (in-page) and csp.js.map (CSP-blocked, loadNetworkResource); the map is not an API"
+
+echo "== serve injects the determinism script"
+"$wret" serve "$work/archive" --port "$((port + 2))" --json > "$work/serve-inject.out" 2>/dev/null & inject_pid=$!
+pids+=($inject_pid)
+for _ in $(seq 50); do [ -s "$work/serve-inject.out" ] && break; sleep 0.1; done
+curl -s --noproxy "" -D "$work/root.headers" -o "$work/root.html" -x "http://127.0.0.1:$((port + 2))" \
+  -H 'Accept: text/html' "http://127.0.0.1:$port/"
+kill "$inject_pid" 2>/dev/null || true
+grep -q 'CLOCK_MS' "$work/root.html" || fail "serve did not inject the determinism script into the root HTML"
+grep -qi '^content-security-policy' "$work/root.headers" && fail "serve kept the Content-Security-Policy header on replayed HTML"
+echo "serve: root HTML carries the determinism script and no CSP header"
 
 echo "== serve --json"
 "$wret" serve "$work/archive" --port "$((port + 2))" --json > "$work/serve.out" 2>/dev/null & serve_pid=$!

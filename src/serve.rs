@@ -42,6 +42,7 @@ use crate::archive::{
     ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, parse_range, range_reply,
     request_variant, sha256_hex,
 };
+use crate::determinism::{inject_script, page_determinism_js, strip_csp_meta};
 
 /// The recorded exchanges with their lookup table.
 #[derive(Debug)]
@@ -309,6 +310,8 @@ impl Certs {
 struct Proxy {
     /// `--json`: stdout carries one document, so request logs go to stderr.
     json: bool,
+    /// The capture's clock, for the determinism script injected into HTML.
+    clock_ms: Option<i64>,
     dir: ArchiveDir,
     replica: Replica,
     certs: Certs,
@@ -384,6 +387,7 @@ pub async fn run(archive: &Path, addr: SocketAddr, json: bool) -> Result<()> {
     }
     let proxy = Arc::new(Proxy {
         json,
+        clock_ms: recorded.clock_ms,
         dir,
         replica: Replica::new(recorded.exchanges),
         certs: Certs::new(ca)?,
@@ -546,9 +550,41 @@ async fn answer(
                 Some(hash) => proxy.dir.body(hash)?,
                 None => Vec::new(),
             };
+            let (headers, bytes) = if is_html(&headers) {
+                replayed_html(headers, &bytes, &page_determinism_js(proxy.clock_ms))
+            } else {
+                (headers, bytes)
+            };
             build_response(StatusCode::from_u16(status)?, &headers, bytes, url)
         }
     }
+}
+
+fn is_html(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type")
+            && v.trim_start()
+                .get(..9)
+                .is_some_and(|p| p.eq_ignore_ascii_case("text/html"))
+    })
+}
+
+/// A replayed HTML page runs the determinism script first, as in a replay browser,
+/// so ids and dates it builds match the recording. Its CSP (header and meta) goes:
+/// the injected inline script would be blocked by it, and the replica is local.
+fn replayed_html(
+    headers: Vec<(String, String)>,
+    html: &[u8],
+    script: &str,
+) -> (Vec<(String, String)>, Vec<u8>) {
+    let headers = headers
+        .into_iter()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("content-security-policy")
+                && !k.eq_ignore_ascii_case("content-security-policy-report-only")
+        })
+        .collect();
+    (headers, inject_script(&strip_csp_meta(html), script))
 }
 
 fn build_response(
@@ -678,6 +714,44 @@ mod tests {
                 ("Location".to_string(), "/next".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn html_replies_get_the_script_and_lose_csp() {
+        let headers = vec![
+            (
+                "Content-Type".to_string(),
+                "Text/HTML; charset=utf-8".to_string(),
+            ),
+            (
+                "Content-Security-Policy".to_string(),
+                "connect-src 'self'".to_string(),
+            ),
+            (
+                "content-security-policy-report-only".to_string(),
+                "x".to_string(),
+            ),
+            ("x-keep".to_string(), "1".to_string()),
+        ];
+        assert!(is_html(&headers));
+        let (headers, html) = replayed_html(
+            headers,
+            br#"<head><meta http-equiv="Content-Security-Policy" content="a"></head>"#,
+            "S",
+        );
+        assert_eq!(
+            headers.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            ["Content-Type", "x-keep"]
+        );
+        assert_eq!(html, b"<head><script>S</script></head>");
+        assert!(!is_html(&[(
+            "content-type".to_string(),
+            "application/json".to_string()
+        )]));
+        assert!(is_html(&[(
+            "content-type".to_string(),
+            "text/html".to_string()
+        )]));
     }
 
     #[test]

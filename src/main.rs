@@ -10,6 +10,7 @@
 mod archive;
 mod browser;
 mod capture;
+mod determinism;
 mod export;
 mod failure;
 mod filter;

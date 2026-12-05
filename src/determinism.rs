@@ -1,0 +1,188 @@
+//! The script that makes a page deterministic (fixed random seed, pinned clock), and
+//! the pure HTML edits that deliver it through `wret serve`.
+//!
+//! Browser capture and verify run it before any page script; `serve` cannot hook the
+//! browser, so it inserts the same script into replayed HTML.
+
+/// Runs before any page script in every document, so values a page makes up in
+/// the browser come out the same in capture and verify and the replica is asked
+/// for what was recorded:
+/// - `Math.random`, `crypto.getRandomValues`, `crypto.randomUUID` draw from a
+///   PRNG with a fixed seed (ids such as `/builder/<random>`);
+/// - `Date` starts at `clock_ms` and runs from there (`?2026-11-5-7-24` cache
+///   busters); with `None` the real `Date` stays untouched.
+pub fn page_determinism_js(clock_ms: Option<i64>) -> String {
+    let clock = clock_ms.map_or("null".to_string(), |ms| ms.to_string());
+    format!("(() => {{ const CLOCK_MS = {clock}; {PAGE_DETERMINISM_JS} }})()")
+}
+
+const PAGE_DETERMINISM_JS: &str = r#"
+  if (CLOCK_MS !== null) {
+    const RealDate = Date;
+    const started = performance.now();
+    const now = () => CLOCK_MS + Math.floor(performance.now() - started);
+    class PinnedDate extends RealDate {
+      constructor(...args) {
+        if (args.length === 0) super(now()); else super(...args);
+      }
+      static now() { return now(); }
+    }
+    globalThis.Date = new Proxy(PinnedDate, {
+      apply: () => new RealDate(now()).toString(),
+    });
+  }
+
+  let seed = 0x2545f491;
+  const next = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  Math.random = next;
+  const c = globalThis.crypto;
+  if (!c) return;
+  const fill = (arr) => {
+    const bytes = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(next() * 256);
+    return arr;
+  };
+  c.getRandomValues = fill;
+  if (c.randomUUID) c.randomUUID = () => {
+    const b = fill(new Uint8Array(16));
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  };
+"#;
+
+/// Inserts `<script>{script}</script>` right after the opening `<head …>` tag; without
+/// `<head>`, after `<html …>`; without either, at the start (after a UTF-8 BOM).
+/// Bytes are scanned, not decoded.
+pub fn inject_script(html: &[u8], script: &str) -> Vec<u8> {
+    let at = match open_tag(html, b"head").or_else(|| open_tag(html, b"html")) {
+        Some((_, end)) => end,
+        None if html.starts_with(BOM) => BOM.len(),
+        None => 0,
+    };
+    let tag = format!("<script>{script}</script>");
+    let mut out = Vec::with_capacity(html.len() + tag.len());
+    out.extend_from_slice(&html[..at]);
+    out.extend_from_slice(tag.as_bytes());
+    out.extend_from_slice(&html[at..]);
+    out
+}
+
+/// Removes `<meta http-equiv="Content-Security-Policy" …>` tags (any case, either
+/// quote style, or unquoted).
+pub fn strip_csp_meta(html: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(html.len());
+    let mut from = 0;
+    while let Some((start, end)) = open_tag(&html[from..], b"meta") {
+        let (start, end) = (from + start, from + end);
+        out.extend_from_slice(&html[from..start]);
+        if !is_csp_meta(&html[start..end]) {
+            out.extend_from_slice(&html[start..end]);
+        }
+        from = end;
+    }
+    out.extend_from_slice(&html[from..]);
+    out
+}
+
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// Span `(start, end)` of the first `<name …>` start tag, name matched ASCII
+/// case-insensitively and only as a whole word (`head` is not `header`). Quoted
+/// attribute values may contain `>`.
+fn open_tag(html: &[u8], name: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i + name.len() < html.len() {
+        let is_tag = html[i] == b'<'
+            && html[i + 1..i + 1 + name.len()].eq_ignore_ascii_case(name)
+            && html
+                .get(i + 1 + name.len())
+                .is_some_and(|c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'));
+        if is_tag {
+            let mut quote = None;
+            for (j, &c) in html.iter().enumerate().skip(i + 1 + name.len()) {
+                match (quote, c) {
+                    (None, b'>') => return Some((i, j + 1)),
+                    (None, b'"' | b'\'') => quote = Some(c),
+                    (Some(q), _) if c == q => quote = None,
+                    _ => {}
+                }
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_csp_meta(tag: &[u8]) -> bool {
+    let lower = tag.to_ascii_lowercase();
+    let Some(at) = lower.windows(10).position(|w| w == b"http-equiv") else {
+        return false;
+    };
+    let rest = lower[at + 10..].trim_ascii_start();
+    let Some(rest) = rest.strip_prefix(b"=") else {
+        return false;
+    };
+    let rest = rest.trim_ascii_start();
+    let rest = rest
+        .strip_prefix(b"\"")
+        .or_else(|| rest.strip_prefix(b"'"))
+        .unwrap_or(rest);
+    rest.starts_with(b"content-security-policy")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_follows_an_uppercase_head_tag() {
+        let out = inject_script(b"<!doctype html><HEAD lang=x><title>t</title>", "S");
+        assert_eq!(
+            out,
+            b"<!doctype html><HEAD lang=x><script>S</script><title>t</title>"
+        );
+    }
+
+    #[test]
+    fn head_is_not_confused_with_header() {
+        let out = inject_script(b"<html><header>h</header>", "S");
+        assert_eq!(out, b"<html><script>S</script><header>h</header>");
+    }
+
+    #[test]
+    fn without_head_the_script_follows_html() {
+        let out = inject_script(b"<html lang=en><body>x</body>", "S");
+        assert_eq!(out, b"<html lang=en><script>S</script><body>x</body>");
+    }
+
+    #[test]
+    fn a_bare_fragment_gets_the_script_after_the_bom() {
+        let out = inject_script(b"\xEF\xBB\xBFhello", "S");
+        assert_eq!(out, b"\xEF\xBB\xBF<script>S</script>hello");
+        assert_eq!(inject_script(b"hi", "S"), b"<script>S</script>hi");
+    }
+
+    #[test]
+    fn bytes_outside_the_insertion_are_unchanged() {
+        let out = inject_script(b"<head>\xFF\xFE\x80</head>", "S");
+        assert_eq!(out, b"<head><script>S</script>\xFF\xFE\x80</head>");
+    }
+
+    #[test]
+    fn csp_meta_goes_in_both_quote_styles_and_other_metas_stay() {
+        let html = br#"<meta charset="utf-8"><META HTTP-EQUIV="Content-Security-Policy" content="a 'b'"><meta http-equiv='content-security-policy' content='x'><meta name="viewport" content="w"><p>x</p>"#;
+        let out = strip_csp_meta(html);
+        assert_eq!(
+            out,
+            br#"<meta charset="utf-8"><meta name="viewport" content="w"><p>x</p>"#
+        );
+    }
+}
