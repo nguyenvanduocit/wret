@@ -98,6 +98,15 @@ compgen -G "$work/out/screens/0-*/screen.png" >/dev/null || fail "export wrote n
 grep -q '/more.json' "$work/out/api/flows.md" || fail "flows.md does not mention /more.json"
 cmp -s "$work/out/assets/127.0.0.1_$port/app.js" "$here/site/app.js" || fail "exported app.js differs from the served file"
 echo "export folder has the index, screens, flows and assets"
+python3 - "$work/out/api/openapi.json" <<'EOF8'
+import json, sys
+paths = json.load(open(sys.argv[1]))["paths"]
+ops = [f"{m.upper()} {p}" for p, item in paths.items() for m, op in item.items()
+       if isinstance(op, dict) and op.get("x-wret-screens")]
+if not ops:
+    sys.exit("no operation in openapi.json carries x-wret-screens")
+print(f"openapi.json: x-wret-screens on {', '.join(ops)}")
+EOF8
 
 echo "== source maps"
 src="$work/out/sources/127.0.0.1_$port/app/src/app.ts"
@@ -181,6 +190,19 @@ echo "== capture ignores a request that never finishes"
 grep -q "never finishes loading, ignored from now on: http://127.0.0.1:$port/hang" "$work/hang.log" \
   || fail "capture did not report the never-finishing /hang request"
 echo "capture: a long-poll request is ignored after the settle timeout"
+
+echo "== the seeded uuid is the same in a second capture"
+"$wret" capture "http://127.0.0.1:$port/rand.html" -o "$work/rand-archive" --depth 0 "${browser_args[@]}" 2> "$work/rand.log" \
+  || { cat "$work/rand.log" >&2; fail "capture of rand.html failed"; }
+python3 - "$work/archive/archive.json" "$work/rand-archive/archive.json" <<'EOF9'
+import json, sys
+def rand(path):
+    return {x["url"] for x in json.load(open(path))["exchanges"] if "/r/" in x["url"]}
+first, second = rand(sys.argv[1]), rand(sys.argv[2])
+if len(second) != 1 or not second <= first:
+    sys.exit(f"second capture requested {second}, first recorded {first}")
+print(f"both captures requested {next(iter(second)).rsplit('/', 1)[1]}")
+EOF9
 
 stop_servers
 curl -sf "http://127.0.0.1:$port/" >/dev/null && fail "fixture server still up"
