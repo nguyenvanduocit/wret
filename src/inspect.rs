@@ -61,22 +61,39 @@ fn text_prefix(bytes: &[u8], max_bytes: usize) -> Option<&str> {
 }
 
 pub fn read_body(dir: &ArchiveDir, url: &str, max_bytes: usize) -> Result<Body> {
-    let (archive, _) = dir.load()?;
+    let (archive, graph) = dir.load()?;
     let wanted = normalize_url(url);
-    let ex = archive
-        .exchanges
+    // The asset is the exchange and path `wret export` picks, so both agree.
+    let index = export::index(&archive, &graph);
+    let (ex, bytes, file) = match index
+        .assets
         .iter()
-        .find(|e| normalize_url(&e.url) == wanted)
-        .with_context(|| format!("no recorded exchange for {url}"))?;
-    let bytes = match &ex.body {
-        Some(hash) => dir.body(hash)?,
-        None => Vec::new(),
+        .find(|a| normalize_url(&a.url) == wanted)
+    {
+        Some(asset) => {
+            let ex = archive
+                .exchanges
+                .iter()
+                .find(|e| {
+                    e.url == asset.url
+                        && e.status == asset.status
+                        && e.body.as_ref() == Some(&asset.body)
+                })
+                .with_context(|| format!("no recorded exchange for {url}"))?;
+            (ex, dir.body(&asset.body)?, Some(asset.file.clone()))
+        }
+        // Recorded without a body (redirect, 204): nothing is exported.
+        None => {
+            let ex = archive
+                .exchanges
+                .iter()
+                .find(|e| normalize_url(&e.url) == wanted)
+                .with_context(|| format!("no recorded exchange for {url}"))?;
+            (ex, Vec::new(), None)
+        }
     };
     let text = text_prefix(&bytes, max_bytes).map(str::to_owned);
-    let binary_path = match text {
-        Some(_) => None,
-        None => export::asset_path(&ex.url).map(|p| p.to_string_lossy().into_owned()),
-    };
+    let binary_path = if text.is_none() { file } else { None };
     Ok(Body {
         url: ex.url.clone(),
         status: ex.status,
@@ -166,6 +183,30 @@ mod tests {
         let b = read_body(&dir, "https://a.com/t", 6)?;
         assert_eq!(b.text.as_deref(), Some("ééé"));
         assert!(!b.truncated);
+        Ok(())
+    }
+
+    #[test]
+    fn binary_path_is_the_exported_file() -> Result<()> {
+        let png = [0x89, b'P', b'N', b'G', 0xff, 0xfe];
+        let dir = archive_with(
+            "collide",
+            &[
+                ("https://a.com/api/items", "image/png", &png),
+                ("https://a.com/api/items/1", "text/plain", b"one"),
+            ],
+        )?;
+        let (archive, graph) = dir.load()?;
+        let exported = export::index(&archive, &graph)
+            .assets
+            .into_iter()
+            .find(|a| a.url == "https://a.com/api/items")
+            .map(|a| a.file);
+        let plain =
+            export::asset_path("https://a.com/api/items").map(|p| p.to_string_lossy().into_owned());
+        assert_ne!(exported, plain, "fixture must collide");
+        let b = read_body(&dir, "https://a.com/api/items", 32768)?;
+        assert_eq!(b.binary_path, exported);
         Ok(())
     }
 }
