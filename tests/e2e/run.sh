@@ -33,14 +33,17 @@ python3 "$here/server.py" "$here/site" "$((port + 1))" & pids+=($!)
 for _ in $(seq 50); do curl -sf "http://127.0.0.1:$port/" >/dev/null && break; sleep 0.1; done
 
 echo "== capture"
-"$wret" capture "http://127.0.0.1:$port/" -o "$work/archive" "${browser_args[@]}"
+"$wret" capture "http://127.0.0.1:$port/" -o "$work/archive" "${browser_args[@]}" 2> "$work/capture.log" \
+  || { cat "$work/capture.log" >&2; fail "capture failed"; }
+cat "$work/capture.log" >&2
 
 echo "== archive contents"
 python3 - "$work/archive/archive.json" <<'EOF'
 import json, sys
 urls = {x["url"].split("/", 3)[3] for x in json.load(open(sys.argv[1]))["exchanges"]}
 need = {"bottom.png": "lazy image below the fold", "more.json": "content loaded on scroll",
-        "frame.js": "cross-site iframe subresource", "data.txt": "range request"}
+        "frame.js": "cross-site iframe subresource", "data.txt": "range request",
+        "app.js.map": "source map (in-page fetch)", "csp.js.map": "source map the CSP blocks"}
 missing = [f"{k} ({v})" for k, v in need.items() if k not in urls]
 if missing:
     sys.exit("missing from archive: " + ", ".join(missing))
@@ -87,7 +90,11 @@ src="$work/out/sources/127.0.0.1_$port/app/src/app.ts"
 [ -f "$src" ] || fail "export wrote no original source $src"
 grep -q 'original app source' "$src" || fail "$src lacks the original source"
 grep -q 'app.js.map' "$work/out/api/openapi.json" && fail "the source map fetch is listed as an API"
-echo "original source unpacked from app.js.map; the map is not an API"
+csp_src="$work/out/sources/127.0.0.1_$port/app/src/csp.ts"
+grep -q 'original csp source' "$csp_src" 2>/dev/null || fail "$csp_src lacks the CSP-blocked map's source"
+grep -q "source map recorded (loadNetworkResource, 200): http://localhost:$((port + 1))/csp.js.map" "$work/capture.log" \
+  || fail "csp.js.map was not recorded through loadNetworkResource"
+echo "original sources unpacked from app.js.map (in-page) and csp.js.map (CSP-blocked, loadNetworkResource); the map is not an API"
 
 echo "== serve --json"
 "$wret" serve "$work/archive" --port "$((port + 2))" --json > "$work/serve.out" 2>/dev/null & serve_pid=$!

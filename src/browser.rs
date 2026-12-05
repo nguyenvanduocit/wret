@@ -14,10 +14,12 @@ use chromiumoxide::cdp::browser_protocol::fetch::{
     self, ContinueRequestParams, EventRequestPaused, FailRequestParams, FulfillRequestParams,
     GetResponseBodyParams, HeaderEntry, RequestPattern, RequestStage,
 };
+use chromiumoxide::cdp::browser_protocol::io;
 use chromiumoxide::cdp::browser_protocol::network::{
     ClearBrowserCookiesParams, ErrorReason, EventLoadingFailed, EventLoadingFinished,
-    EventRequestWillBeSent, Headers, Request, ResourceType, SetBypassServiceWorkerParams,
-    SetCacheDisabledParams, SetExtraHttpHeadersParams,
+    EventRequestWillBeSent, Headers, LoadNetworkResourceOptions, LoadNetworkResourceParams,
+    Request, ResourceType, SetBypassServiceWorkerParams, SetCacheDisabledParams,
+    SetExtraHttpHeadersParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::AddScriptToEvaluateOnNewDocumentParams;
 use chromiumoxide::cdp::browser_protocol::storage::ClearDataForOriginParams;
@@ -418,6 +420,20 @@ impl Session {
         result.into_value().context("decode evaluate result")
     }
 
+    /// Loads `url` with `Network.loadNetworkResource` in a helper `about:blank`
+    /// tab of the same browser (same proxy and profile): the page's own
+    /// Content-Security-Policy (`connect-src`) applies to that call in the
+    /// page's frame, a blank tab has none. The tab is closed afterwards.
+    /// Errors when the browser could not load the URL at all.
+    pub async fn load_resource(&self, url: &str) -> Result<Loaded> {
+        let tab = self.browser.new_page("about:blank").await?;
+        let loaded = load_in(&tab, url).await;
+        if let Err(e) = tab.close().await {
+            eprintln!("close helper tab: {e:#}");
+        }
+        loaded
+    }
+
     /// Full-page PNG of what the page shows now.
     pub async fn screenshot(&self) -> Result<Vec<u8>> {
         let params = ScreenshotParams::builder().full_page(true).build();
@@ -458,6 +474,71 @@ impl Session {
     }
 }
 
+/// `Network.loadNetworkResource` of `url` in `page`'s main frame, read to the end.
+async fn load_in(page: &Page, url: &str) -> Result<Loaded> {
+    let frame = page
+        .mainframe()
+        .await?
+        .context("helper tab has no main frame")?;
+    let params = LoadNetworkResourceParams::builder()
+        .frame_id(frame)
+        .url(url)
+        .options(LoadNetworkResourceOptions::new(true, true))
+        .build()
+        .map_err(|e| anyhow!("loadNetworkResource params: {e}"))?;
+    let resource = page.execute(params).await?.result.resource;
+    let (true, Some(stream)) = (resource.success, resource.stream) else {
+        anyhow::bail!(
+            "load failed: {}",
+            resource
+                .net_error_name
+                .unwrap_or_else(|| "no stream".into())
+        );
+    };
+    let mut body = Vec::new();
+    let read: Result<()> = loop {
+        let chunk = match page.execute(io::ReadParams::new(stream.clone())).await {
+            Ok(c) => c.result,
+            Err(e) => break Err(e.into()),
+        };
+        if chunk.base64_encoded.unwrap_or(false) {
+            match BASE64_STANDARD.decode(&chunk.data) {
+                Ok(bytes) => body.extend(bytes),
+                Err(e) => break Err(e.into()),
+            }
+        } else {
+            body.extend(chunk.data.into_bytes());
+        }
+        if chunk.eof {
+            break Ok(());
+        }
+    };
+    let closed = page.execute(io::CloseParams::new(stream)).await;
+    read?;
+    closed?;
+    let headers = resource
+        .headers
+        .and_then(|h| h.inner().as_object().cloned())
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k, v.as_str().map_or_else(|| v.to_string(), str::to_string)))
+        .collect();
+    Ok(Loaded {
+        // HTTP status codes are small integers; CDP sends them as a double.
+        status: resource.http_status_code.map_or(0, |s| s as i64),
+        headers,
+        body,
+    })
+}
+
+/// A response loaded by [`Session::load_resource`].
+#[derive(Debug)]
+pub struct Loaded {
+    pub status: i64,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
 /// Exchanges recorded so far, shared with the recording task.
 #[derive(Debug, Clone, Default)]
 pub struct Recording {
@@ -490,6 +571,26 @@ impl Recording {
             .unwrap_or_default();
         log.sort_by_key(|(seq, _)| *seq);
         log.into_iter().map(|(_, r)| r).collect()
+    }
+    /// Records a GET of `url` that wret loaded itself, outside the page's
+    /// traffic (`resource_type` "Other"), after everything recorded so far.
+    pub fn record_external(&self, dir: &ArchiveDir, url: &str, loaded: &Loaded) -> Result<()> {
+        let body = dir.put_body(&loaded.body)?;
+        self.push(
+            u64::MAX,
+            Exchange {
+                method: "GET".into(),
+                url: url.into(),
+                resource_type: "Other".into(),
+                variant: None,
+                request_body: None,
+                request_headers: Vec::new(),
+                status: loaded.status,
+                headers: loaded.headers.clone(),
+                body: Some(body),
+            },
+        );
+        Ok(())
     }
     /// Inserts the exchange at its place in event order (`seq`). Of two equal
     /// exchanges (same request, same response; headers are ignored: `Date` and

@@ -177,7 +177,8 @@ impl Explorer<'_> {
 
     /// Fetches, from the page, the source maps that recorded scripts and
     /// stylesheets reference and that are not recorded yet, so the recording
-    /// picks them up. Maps still not recorded go to `sourcemaps_missing`.
+    /// picks them up; maps the page could not fetch are loaded through CDP
+    /// instead. Maps still not recorded go to `sourcemaps_missing`.
     /// Returns the URLs fetched.
     async fn fetch_sourcemaps(&mut self) -> Vec<String> {
         if self.limits.sourcemaps == SourceMaps::Off {
@@ -199,15 +200,43 @@ impl Explorer<'_> {
         let settle = self.limits.settle;
         let slow = self.session.settle(settle.quiet, settle.max).await;
         self.report.slow.extend(slow);
-        let recorded = self.recording.snapshot();
-        let have = held(&recorded);
-        self.report.sourcemaps_missing.extend(
-            wanted
-                .iter()
-                .filter(|u| !have.contains(u.as_str()))
-                .cloned(),
-        );
+        let in_page: HashSet<String> = held(&self.recording.snapshot())
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        for url in &wanted {
+            if in_page.contains(url) {
+                eprintln!("source map recorded (in-page fetch): {url}");
+                continue;
+            }
+            // The page's CSP (connect-src) or the document the tab ended on can
+            // block the in-page fetch; a blank helper tab has neither.
+            match self.load_map(url).await {
+                Ok(status) => {
+                    eprintln!("source map recorded (loadNetworkResource, {status}): {url}");
+                }
+                Err(e) => {
+                    eprintln!("source map missing: {url}: {e:#}");
+                    self.report.sourcemaps_missing.push(url.clone());
+                }
+            }
+        }
         wanted
+    }
+
+    /// Loads one map outside the page and records it unless the recording
+    /// already caught it. Errors unless the load answered 2xx.
+    async fn load_map(&self, url: &str) -> Result<i64> {
+        let loaded = self.session.load_resource(url).await?;
+        if !held(&self.recording.snapshot()).contains(url) {
+            self.recording.record_external(&self.dir, url, &loaded)?;
+        }
+        anyhow::ensure!(
+            (200..300).contains(&loaded.status),
+            "HTTP {}",
+            loaded.status
+        );
+        Ok(loaded.status)
     }
 
     /// External map URLs referenced by recorded scripts and stylesheets (in
