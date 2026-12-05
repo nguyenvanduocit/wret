@@ -728,23 +728,35 @@ fn check_out(out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `path` with symlinks resolved, also when its last components do not exist yet.
-fn real_path(path: &Path) -> Result<PathBuf> {
-    let path = std::path::absolute(path)?;
-    for existing in path.ancestors() {
-        if let Ok(real) = existing.canonicalize() {
-            let rest = path.strip_prefix(existing)?;
-            return Ok(real.join(rest));
-        }
+/// The real path `out` names, with symlinks and `..` resolved, creating
+/// nothing: `out` itself if it exists, else its existing parent plus its name.
+fn resolve_out(out: &Path) -> Result<PathBuf> {
+    if out.exists() {
+        return out
+            .canonicalize()
+            .with_context(|| format!("resolve {}", out.display()));
     }
-    Ok(path)
+    let name = out
+        .file_name()
+        .with_context(|| format!("{} does not name a directory", out.display()))?;
+    let parent = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent = parent
+        .canonicalize()
+        .with_context(|| format!("parent of {} must exist", out.display()))?;
+    Ok(parent.join(name))
 }
 
-/// Fails when emptying `out` would touch the archive (or the export would land in it).
+/// Fails when emptying `out` would touch the archive (or the export would land
+/// in it). `out` is already resolved by [`resolve_out`].
 fn check_apart(archive: &Path, out: &Path) -> Result<()> {
-    let (archive, out) = (real_path(archive)?, real_path(out)?);
+    let archive = archive
+        .canonicalize()
+        .with_context(|| format!("resolve {}", archive.display()))?;
     anyhow::ensure!(
-        !archive.starts_with(&out) && !out.starts_with(&archive),
+        !archive.starts_with(out) && !out.starts_with(&archive),
         "refusing to export: {} and the archive {} contain one another",
         out.display(),
         archive.display()
@@ -772,6 +784,8 @@ fn empty_out(out: &Path) -> Result<()> {
 /// previous export. `.wret-export` is written first (the folder is wret's from
 /// then on, so a failed export can be re-run); `index.json` last (complete).
 pub fn write(dir: &ArchiveDir, out: &Path, opts: &ExportOptions) -> Result<Index> {
+    let out = resolve_out(out)?;
+    let out = out.as_path();
     check_out(out)?;
     check_apart(dir.root(), out)?;
     let (archive, graph) = dir.load()?;
@@ -1271,9 +1285,18 @@ mod tests {
         let (archive, graph, files) = sample();
         let out = tmp.join("out");
         let dir = write_archive(&out.join("archive"), &archive, &graph, &files)?;
+        std::fs::write(out.join("foreign.txt"), "mine")?;
+        // `..` through a missing directory, and through existing ones.
+        assert!(write(&dir, &tmp.join("nonexist/../out"), &OPTS).is_err());
+        assert!(!tmp.join("nonexist").exists());
+        assert!(write(&dir, &out.join("archive/../../out"), &OPTS).is_err());
+        assert!(out.join("foreign.txt").is_file());
+        std::fs::remove_file(out.join("foreign.txt"))?;
         std::fs::write(out.join(MARKER), "")?;
         assert!(write(&dir, &out, &OPTS).is_err());
+        assert!(write(&dir, &tmp.join("nonexist/../out"), &OPTS).is_err());
         assert!(write(&dir, &out.join("archive/inner"), &OPTS).is_err());
+        assert!(write(&dir, &out.join("archive/.."), &OPTS).is_err());
         assert!(out.join("archive/archive.json").is_file());
         assert!(dir.load().is_ok());
         std::fs::remove_dir_all(&tmp)?;
