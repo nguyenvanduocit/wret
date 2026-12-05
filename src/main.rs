@@ -5,6 +5,7 @@
 //! verify  → property-based check that the replica behaves like the recording
 //! apis    → list the API endpoints the site called, optionally as an OpenAPI 3.1 spec
 //! serve   → the offline replica as an HTTP(S) proxy for any browser
+//! export  → a folder of screens, APIs and assets an AI agent reads to rebuild the site
 
 mod archive;
 mod browser;
@@ -69,6 +70,15 @@ enum Command {
         /// Address to listen on
         #[arg(long, default_value = "127.0.0.1")]
         bind: IpAddr,
+    },
+    /// Write a folder of screens, APIs and assets for an AI agent (replaces a previous export)
+    Export {
+        archive: PathBuf,
+        /// Output directory: missing, empty, or a previous export
+        out: PathBuf,
+        /// Cut example request/response bodies longer than this many bytes
+        #[arg(long, default_value_t = 65536)]
+        max_example_bytes: usize,
     },
 }
 
@@ -217,6 +227,23 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             bind,
         } => {
             serve::run(&archive, std::net::SocketAddr::new(bind, port)).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Export {
+            archive,
+            out,
+            max_example_bytes,
+        } => {
+            let opts = export::ExportOptions { max_example_bytes };
+            let index = export::write(&ArchiveDir::open(&archive)?, &out, &opts)?;
+            println!(
+                "exported {} screens, {} API operations, {} assets, {} gaps to {}",
+                index.screens.len(),
+                index.apis.len(),
+                index.assets.len(),
+                index.gaps.len(),
+                out.display()
+            );
             Ok(ExitCode::SUCCESS)
         }
     }

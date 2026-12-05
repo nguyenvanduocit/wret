@@ -74,6 +74,14 @@ for s in states:
 print(f"{len(states)} states carry dom, text and a PNG screenshot")
 EOF2
 
+echo "== export"
+"$wret" export "$work/archive" "$work/out"
+[ -f "$work/out/INDEX.md" ] || fail "export wrote no INDEX.md"
+compgen -G "$work/out/screens/0-*/screen.png" >/dev/null || fail "export wrote no screen 0 screenshot"
+grep -q '/more.json' "$work/out/api/flows.md" || fail "flows.md does not mention /more.json"
+cmp -s "$work/out/assets/127.0.0.1_$port/app.js" "$here/site/app.js" || fail "exported app.js differs from the served file"
+echo "export folder has the index, screens, flows and assets"
+
 stop_servers
 curl -sf "http://127.0.0.1:$port/" >/dev/null && fail "fixture server still up"
 
