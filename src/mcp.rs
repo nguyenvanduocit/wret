@@ -17,6 +17,7 @@ use rmcp::model::{
     CallToolResult, ContentBlock, Implementation, ProgressNotificationParam, RequestMetaObject,
     ServerCapabilities, ServerConfig,
 };
+use rmcp::service::RequestContext;
 use rmcp::{
     Peer, RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router,
 };
@@ -123,6 +124,7 @@ impl Wret {
         Parameters(p): Parameters<CaptureParams>,
         meta: RequestMetaObject,
         peer: Peer<RoleServer>,
+        ctx: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let defaults = capture::Limits::default();
         let limits = capture::Limits {
@@ -153,11 +155,11 @@ impl Wret {
             // The receiver is gone when the client asked for no progress.
             let _ = tx.send((id, url.to_string()));
         };
-        let summary = async {
+        let summary = unless_cancelled(&ctx, async {
             let url = Url::parse(&p.url).with_context(|| format!("url {:?}", p.url))?;
             let filter = UrlFilter::new(&url, &[], &[], true)?;
             capture::run(&url, &p.out, filter, &browser, limits, &on_state).await
-        }
+        })
         .await;
         drop(on_state);
         if let Some(forward) = forward
@@ -171,13 +173,18 @@ impl Wret {
     #[tool(
         description = "Check in a real browser, offline, that the replica of `archive` behaves like the recording (random walks over the state graph). Returns the verify report; `failure` is null on PASS."
     )]
-    async fn verify(&self, Parameters(p): Parameters<VerifyParams>) -> CallToolResult {
+    async fn verify(
+        &self,
+        Parameters(p): Parameters<VerifyParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
         let defaults = verify::Params::default();
         let params = verify::Params {
             cases: p.cases.unwrap_or(defaults.cases),
             ..defaults
         };
-        reply(verify::run(&p.archive, &BrowserOptions::default(), params).await)
+        let browser = BrowserOptions::default();
+        reply(unless_cancelled(&ctx, verify::run(&p.archive, &browser, params)).await)
     }
 
     #[tool(
@@ -266,6 +273,19 @@ impl ServerHandler for Wret {
                  what an agent needs to rebuild it: capture, then inspect_gaps, then verify, \
                  then export and read INDEX.md.",
             )
+    }
+}
+
+/// Runs `work` unless the client cancels the call first (`notifications/cancelled`).
+/// rmcp only signals cancellation; dropping `work` drops its browser session,
+/// which kills the browser process.
+async fn unless_cancelled<T>(
+    ctx: &RequestContext<RoleServer>,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        done = work => done,
+        _ = ctx.ct.cancelled() => Err(anyhow::anyhow!("cancelled by the client")),
     }
 }
 
