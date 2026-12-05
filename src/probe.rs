@@ -114,6 +114,20 @@ pub async fn perform(
     settle: Settle,
     clean_origins: &[String],
 ) -> Result<Vec<String>> {
+    let mut slow = Vec::new();
+    perform_collecting(session, action, settle, clean_origins, &mut slow).await?;
+    Ok(slow)
+}
+
+/// Like [`perform`], but adds slow URLs to `slow` as they are found, so the
+/// ones seen before an error are kept.
+pub async fn perform_collecting(
+    session: &Session,
+    action: &Action,
+    settle: Settle,
+    clean_origins: &[String],
+    slow: &mut Vec<String>,
+) -> Result<()> {
     match action {
         Action::Navigate { url } => {
             session.clear_site_data(clean_origins).await?;
@@ -130,9 +144,8 @@ pub async fn perform(
             }
         }
     }
-    let mut slow = session.settle(settle.quiet, settle.max).await;
-    slow.extend(scroll_through(session, settle).await?);
-    Ok(slow)
+    slow.extend(session.settle(settle.quiet, settle.max).await);
+    scroll_through(session, settle, slow).await
 }
 
 /// Scroll steps before giving up on reaching the bottom (infinite feeds never end).
@@ -144,7 +157,7 @@ const SCROLL_STEP_JS: &str = "(() => { window.scrollBy(0, window.innerHeight); \
 /// Scrolls to the bottom one screen at a time, then back to the top, so content
 /// that loads when it scrolls into view (lazy images, infinite lists) is loaded
 /// — the same way in capture and in verify.
-async fn scroll_through(session: &Session, settle: Settle) -> Result<Vec<String>> {
+async fn scroll_through(session: &Session, settle: Settle, slow: &mut Vec<String>) -> Result<()> {
     for _ in 0..MAX_SCROLL_STEPS {
         let at_bottom: bool = session.eval(SCROLL_STEP_JS).await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -152,9 +165,9 @@ async fn scroll_through(session: &Session, settle: Settle) -> Result<Vec<String>
             break;
         }
     }
-    let slow = session.settle(settle.quiet, settle.max).await;
+    slow.extend(session.settle(settle.quiet, settle.max).await);
     let _: bool = session
         .eval("(() => { window.scrollTo(0, 0); return true; })()")
         .await?;
-    Ok(slow)
+    Ok(())
 }

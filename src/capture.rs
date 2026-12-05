@@ -174,14 +174,17 @@ impl Explorer<'_> {
         } else {
             Vec::new()
         };
-        let slow = probe::perform(self.session, action, self.limits.settle, &clean).await?;
+        let mut slow = Vec::new();
+        let done =
+            probe::perform_collecting(self.session, action, self.limits.settle, &clean, &mut slow)
+                .await;
         self.report.slow = dedup(
             std::mem::take(&mut self.report.slow)
                 .into_iter()
                 .chain(slow)
                 .collect(),
         );
-        Ok(())
+        done
     }
 
     /// In-scope actions available in `state`: clicks first (they need the tab
