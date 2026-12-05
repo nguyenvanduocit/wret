@@ -206,7 +206,9 @@ A JSON body is parsed; a body cut to `--max-example-bytes` is text.
 1. `api/openapi.json`: every recorded XHR/fetch operation with templated path,
    query params, request and response JSON schemas and one example each.
    `x-wret-screens` names the screens that call it.
-2. `api/auth.md`: auth headers and cookies (live values) and which endpoints send them.
+2. `api/auth.md`: auth headers and the cookies the browser sent (live values) and which
+   endpoints send them. Set-Cookie headers are not visible at capture, so it cannot say
+   which response set a cookie.
 3. `api/examples/<operationId>/`: one real request/response pair per operation.
 4. `api/flows.md`: the order calls happen in for each user action.
 5. Only recorded traffic is in the spec: operations the UI never called during

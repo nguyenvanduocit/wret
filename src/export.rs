@@ -630,7 +630,8 @@ fn url_path(url: &str) -> String {
 pub fn auth_md(exchanges: &[Exchange]) -> String {
     // (header, value) → API paths that sent it, and how many other requests did.
     let mut sent: BTreeMap<(String, &str), (BTreeSet<String>, usize)> = BTreeMap::new();
-    let mut set_cookies: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    // Cookie name → paths of the requests that sent it.
+    let mut cookies: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for ex in exchanges {
         for (name, value) in ex.request_headers.iter().filter(|(n, _)| is_auth_header(n)) {
             let entry = sent.entry((name.to_ascii_lowercase(), value)).or_default();
@@ -642,16 +643,15 @@ pub fn auth_md(exchanges: &[Exchange]) -> String {
             }
         }
         for (_, value) in ex
-            .headers
+            .request_headers
             .iter()
-            .filter(|(n, _)| n.eq_ignore_ascii_case("set-cookie"))
+            .filter(|(n, _)| n.eq_ignore_ascii_case("cookie"))
         {
-            for line in value.lines() {
-                let name = line.split(['=', ';']).next().unwrap_or_default().trim();
-                set_cookies
-                    .entry(name)
-                    .or_default()
-                    .insert(url_path(&ex.url));
+            for pair in value.split(';') {
+                let name = pair.split('=').next().unwrap_or_default().trim();
+                if !name.is_empty() {
+                    cookies.entry(name).or_default().insert(url_path(&ex.url));
+                }
             }
         }
     }
@@ -673,13 +673,14 @@ pub fn auth_md(exchanges: &[Exchange]) -> String {
             }
         );
     }
-    md.push_str("\n## Cookies set by the server\n\n");
-    if set_cookies.is_empty() {
-        md.push_str("None.\n");
+    md.push_str("\n## Cookies the browser sent\n\n");
+    md.push_str("Set-Cookie headers are not visible at capture.\n\n");
+    if cookies.is_empty() {
+        md.push_str("No recorded request carried a `cookie` header.\n");
     }
-    for (name, paths) in &set_cookies {
+    for (name, paths) in &cookies {
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-        let _ = writeln!(md, "- `{name}` set by: {}", paths.join(", "));
+        let _ = writeln!(md, "- `{name}` sent to: {}", paths.join(", "));
     }
     md
 }
@@ -1354,12 +1355,28 @@ mod tests {
             ("Authorization".into(), "Bearer abc".into()),
             ("Accept".into(), "*/*".into()),
         ];
-        me.headers = vec![("set-cookie".into(), "sid=1; Path=/".into())];
         let md = auth_md(&[me]);
         assert!(md.contains("authorization: Bearer abc"), "{md}");
         assert!(md.contains("/api/me"), "{md}");
-        assert!(md.contains("sid"), "{md}");
         assert!(!md.contains("Accept"), "{md}");
+        Ok(())
+    }
+
+    #[test]
+    fn auth_md_lists_cookies_the_browser_sent() -> anyhow::Result<()> {
+        let mut me = ex("GET", "https://a.com/api/me", "Xhr", "{}");
+        me.request_headers = vec![("Cookie".into(), "sid=abc; theme=dark".into())];
+        let mut page = ex("GET", "https://a.com/home", "Document", "");
+        page.request_headers = vec![("cookie".into(), "sid=abc".into())];
+        let md = auth_md(&[me, page]);
+        assert!(md.contains("## Cookies the browser sent"), "{md}");
+        assert!(md.contains("- `sid` sent to: /api/me, /home"), "{md}");
+        assert!(md.contains("- `theme` sent to: /api/me"), "{md}");
+        assert!(
+            md.contains("Set-Cookie headers are not visible at capture."),
+            "{md}"
+        );
+        assert!(!md.contains("None."), "{md}");
         Ok(())
     }
 
