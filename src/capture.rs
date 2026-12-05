@@ -7,10 +7,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use regex::Regex;
+use serde::Serialize;
 use url::Url;
 
 use crate::archive::{Archive, ArchiveDir, CaptureReport, FORMAT, RequestRef};
 use crate::browser::{BrowserOptions, Recording, Session};
+use crate::failure::Failure;
 use crate::filter::UrlFilter;
 use crate::graph::{Action, Graph, StateId};
 use crate::probe::{self, Settle};
@@ -30,6 +32,7 @@ pub struct Limits {
     pub screenshots: bool,
 }
 
+#[derive(Serialize)]
 pub struct Summary {
     pub states: usize,
     pub edges: usize,
@@ -136,7 +139,8 @@ impl Explorer<'_> {
             .step(None, &start)
             .await?
             .map(|(id, _)| id)
-            .context("root page is outside the capture scope")?;
+            .context("root page is outside the capture scope or failed to load")
+            .context(Failure::RootUnreachable)?;
         self.paths.push(vec![start]);
         self.depth.push(0);
         let mut queue = VecDeque::from([first]);

@@ -11,6 +11,7 @@ mod archive;
 mod browser;
 mod capture;
 mod export;
+mod failure;
 mod filter;
 mod graph;
 mod inspect;
@@ -26,6 +27,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
 use url::Url;
 
 use crate::archive::{ArchiveDir, api_endpoints};
@@ -39,6 +41,9 @@ use crate::probe::Settle;
     about = "Website Reverse Engineering Toolkit: capture a site with a real browser, replay it offline, verify the replica"
 )]
 struct Cli {
+    /// Print one JSON document on stdout (errors as {"error", "code"}); logs go to stderr
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -229,28 +234,45 @@ impl BrowserArgs {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run(Cli::parse()).await {
+    let cli = Cli::parse();
+    let json = cli.json;
+    match run(cli).await {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("error: {e:#}");
-            ExitCode::from(2)
+            let code = failure::exit_code(&e);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"error": format!("{e:#}"), "code": code})
+                );
+            } else {
+                eprintln!("error: {e:#}");
+            }
+            ExitCode::from(code)
         }
     }
 }
 
+/// Prints `value` as the command's one JSON document.
+fn emit<T: Serialize>(value: &T) -> Result<()> {
+    println!("{}", serde_json::to_string(value)?);
+    Ok(())
+}
+
 async fn run(cli: Cli) -> Result<ExitCode> {
+    let json = cli.json;
     match cli.command {
-        Command::Capture(args) => capture(args).await,
-        Command::Browse { archive, browser } => browse(&archive, &browser.options()?).await,
-        Command::Verify(args) => verify(args).await,
-        Command::Apis { archive, openapi } => apis(&archive, openapi.as_deref()),
-        Command::Inspect { what } => inspect_cmd(what),
+        Command::Capture(args) => capture(args, json).await,
+        Command::Browse { archive, browser } => browse(&archive, &browser.options()?, json).await,
+        Command::Verify(args) => verify(args, json).await,
+        Command::Apis { archive, openapi } => apis(&archive, openapi.as_deref(), json),
+        Command::Inspect { what } => inspect_cmd(what, json),
         Command::Serve {
             archive,
             port,
             bind,
         } => {
-            serve::run(&archive, std::net::SocketAddr::new(bind, port)).await?;
+            serve::run(&archive, std::net::SocketAddr::new(bind, port), json).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Export {
@@ -260,41 +282,60 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         } => {
             let opts = export::ExportOptions { max_example_bytes };
             let index = export::write(&ArchiveDir::open(&archive)?, &out, &opts)?;
-            println!(
-                "exported {} screens, {} API operations, {} assets, {} gaps to {}",
-                index.screens.len(),
-                index.apis.len(),
-                index.assets.len(),
-                index.gaps.len(),
-                out.display()
-            );
+            if json {
+                emit(&index)?;
+            } else {
+                println!(
+                    "exported {} screens, {} API operations, {} assets, {} gaps to {}",
+                    index.screens.len(),
+                    index.apis.len(),
+                    index.assets.len(),
+                    index.gaps.len(),
+                    out.display()
+                );
+            }
             Ok(ExitCode::SUCCESS)
         }
     }
 }
 
-fn inspect_cmd(what: InspectCmd) -> Result<ExitCode> {
+fn inspect_cmd(what: InspectCmd, json: bool) -> Result<ExitCode> {
     match what {
         InspectCmd::Screens { archive } => {
-            for s in inspect::screens(&ArchiveDir::open(&archive)?)? {
-                println!("{:<4} {}  {}", s.id, s.url, s.title);
+            let screens = inspect::screens(&ArchiveDir::open(&archive)?)?;
+            if json {
+                emit(&screens)?;
+            } else {
+                for s in &screens {
+                    println!("{:<4} {}  {}", s.id, s.url, s.title);
+                }
             }
         }
         InspectCmd::Apis { archive } => {
-            for a in inspect::apis(&ArchiveDir::open(&archive)?)? {
-                let statuses: Vec<String> = a.statuses.iter().map(i64::to_string).collect();
-                println!(
-                    "{:<7} {}  [{}] x{}",
-                    a.method,
-                    a.path,
-                    statuses.join(","),
-                    a.calls
-                );
+            let apis = inspect::apis(&ArchiveDir::open(&archive)?)?;
+            if json {
+                emit(&apis)?;
+            } else {
+                for a in &apis {
+                    let statuses: Vec<String> = a.statuses.iter().map(i64::to_string).collect();
+                    println!(
+                        "{:<7} {}  [{}] x{}",
+                        a.method,
+                        a.path,
+                        statuses.join(","),
+                        a.calls
+                    );
+                }
             }
         }
         InspectCmd::Gaps { archive } => {
-            for g in inspect::gaps(&ArchiveDir::open(&archive)?)? {
-                println!("{:<14} {}  -> {}", g.kind, g.detail, g.fix);
+            let gaps = inspect::gaps(&ArchiveDir::open(&archive)?)?;
+            if json {
+                emit(&gaps)?;
+            } else {
+                for g in &gaps {
+                    println!("{:<14} {}  -> {}", g.kind, g.detail, g.fix);
+                }
             }
         }
         InspectCmd::Body {
@@ -303,6 +344,10 @@ fn inspect_cmd(what: InspectCmd) -> Result<ExitCode> {
             max_bytes,
         } => {
             let b = inspect::read_body(&ArchiveDir::open(&archive)?, &url, max_bytes)?;
+            if json {
+                emit(&b)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             match (&b.text, &b.binary_path) {
                 (Some(text), _) => {
                     print!("{text}");
@@ -318,7 +363,7 @@ fn inspect_cmd(what: InspectCmd) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn capture(args: CaptureArgs) -> Result<ExitCode> {
+async fn capture(args: CaptureArgs, json: bool) -> Result<ExitCode> {
     let filter = UrlFilter::new(
         &args.url,
         &args.include,
@@ -342,6 +387,10 @@ async fn capture(args: CaptureArgs) -> Result<ExitCode> {
         limits,
     )
     .await?;
+    if json {
+        emit(&s)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     println!(
         "captured {} states, {} transitions, {} exchanges into {}",
         s.states,
@@ -370,7 +419,7 @@ async fn capture(args: CaptureArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn browse(archive: &std::path::Path, opts: &BrowserOptions) -> Result<ExitCode> {
+async fn browse(archive: &std::path::Path, opts: &BrowserOptions, json: bool) -> Result<ExitCode> {
     let dir = ArchiveDir::open(archive)?;
     let (recorded, _) = dir.load()?;
     let opts = BrowserOptions {
@@ -380,13 +429,20 @@ async fn browse(archive: &std::path::Path, opts: &BrowserOptions) -> Result<Exit
     let mut session = Session::launch(&opts, recorded.clock_ms).await?;
     let misses = session.replay(dir, recorded.exchanges).await?;
     session.goto(&recorded.root_url).await?;
-    println!(
+    let replaying = format!(
         "replaying {} offline — close the window to exit",
         recorded.root_url
     );
+    if json {
+        eprintln!("{replaying}");
+    } else {
+        println!("{replaying}");
+    }
     session.wait_closed().await?;
     let missed = misses.take();
-    if !missed.is_empty() {
+    if json {
+        emit(&serde_json::json!({"root_url": recorded.root_url, "missed": missed}))?;
+    } else if !missed.is_empty() {
         println!("{} requests were not in the archive:", missed.len());
         for m in missed {
             println!("  {} {} ({})", m.method, m.url, m.resource_type);
@@ -395,13 +451,21 @@ async fn browse(archive: &std::path::Path, opts: &BrowserOptions) -> Result<Exit
     Ok(ExitCode::SUCCESS)
 }
 
-async fn verify(args: VerifyArgs) -> Result<ExitCode> {
+async fn verify(args: VerifyArgs, json: bool) -> Result<ExitCode> {
     let params = verify::Params {
         cases: args.cases,
         max_steps: args.max_steps,
         settle: args.settle.settle(),
     };
     let r = verify::run(&args.archive, &args.browser.options()?, params).await?;
+    if json {
+        emit(&r)?;
+        return Ok(if r.failure.is_none() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     println!(
         "coverage: {}/{} transitions, {}/{} states",
         r.edges_covered, r.edges_total, r.states_covered, r.states_total
@@ -440,28 +504,41 @@ async fn verify(args: VerifyArgs) -> Result<ExitCode> {
     }
 }
 
-fn apis(archive: &std::path::Path, openapi: Option<&std::path::Path>) -> Result<ExitCode> {
+fn apis(
+    archive: &std::path::Path,
+    openapi: Option<&std::path::Path>,
+    json: bool,
+) -> Result<ExitCode> {
     let dir = ArchiveDir::open(archive)?;
-    let (recorded, _) = dir.load()?;
-    for ep in api_endpoints(&recorded.exchanges) {
-        let statuses: Vec<String> = ep.statuses.iter().map(i64::to_string).collect();
-        println!(
-            "{:<7} {}  [{}] x{}",
-            ep.method,
-            ep.url,
-            statuses.join(","),
-            ep.calls
-        );
+    let (recorded, graph) = dir.load()?;
+    if json {
+        emit(&export::index(&recorded, &graph).apis)?;
+    } else {
+        for ep in api_endpoints(&recorded.exchanges) {
+            let statuses: Vec<String> = ep.statuses.iter().map(i64::to_string).collect();
+            println!(
+                "{:<7} {}  [{}] x{}",
+                ep.method,
+                ep.url,
+                statuses.join(","),
+                ep.calls
+            );
+        }
     }
     if let Some(out) = openapi {
         let spec = openapi::build_spec(&recorded.exchanges, |hash| dir.body(hash).ok());
         let paths = spec["paths"].as_object().map_or(0, |p| p.len());
         std::fs::write(out, serde_json::to_vec_pretty(&spec)?)
             .with_context(|| format!("write {}", out.display()))?;
-        println!(
+        let wrote = format!(
             "wrote OpenAPI 3.1 spec ({paths} paths) to {}",
             out.display()
         );
+        if json {
+            eprintln!("{wrote}");
+        } else {
+            println!("{wrote}");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -23,6 +23,7 @@ use chromiumoxide::cdp::browser_protocol::page::AddScriptToEvaluateOnNewDocument
 use chromiumoxide::cdp::browser_protocol::storage::ClearDataForOriginParams;
 use chromiumoxide::page::{Page, ScreenshotParams};
 use futures::StreamExt;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::task::JoinHandle;
 
@@ -30,6 +31,7 @@ use crate::archive::{
     ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, RequestRef, origins_of, parse_range,
     range_reply, request_variant, sha256_hex,
 };
+use crate::failure::Failure;
 
 #[derive(Debug, Clone, Default)]
 pub struct BrowserOptions {
@@ -130,6 +132,12 @@ impl Session {
     /// Launches the browser. Every document it loads sees a clock starting at
     /// `clock_ms` and a fixed random seed (see [`page_determinism_js`]).
     pub async fn launch(opts: &BrowserOptions, clock_ms: Option<i64>) -> Result<Self> {
+        Self::launch_unclassified(opts, clock_ms)
+            .await
+            .context(Failure::BrowserLaunch)
+    }
+
+    async fn launch_unclassified(opts: &BrowserOptions, clock_ms: Option<i64>) -> Result<Self> {
         let executable = match &opts.executable {
             Some(p) => p.clone(),
             None => find_cloakbrowser()?,
@@ -522,7 +530,7 @@ impl Recording {
 }
 
 /// A request the archive could not answer during replay.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct Miss {
     pub method: String,
     pub url: String,

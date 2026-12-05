@@ -88,6 +88,27 @@ curl -sf "http://127.0.0.1:$port/" >/dev/null && fail "fixture server still up"
 echo "== verify (site offline)"
 "$wret" verify "$work/archive" --cases 12 "${browser_args[@]}" || fail "verify should pass"
 
+echo "== verify --json (site offline)"
+"$wret" verify "$work/archive" --cases 4 --json "${browser_args[@]}" > "$work/verify.json" 2>/dev/null \
+  || fail "verify --json should exit 0 on a good archive"
+python3 - "$work/verify.json" <<'EOF3'
+import json, sys
+r = json.load(open(sys.argv[1]))
+if r["failure"] is not None:
+    sys.exit(f"verify --json reported a failure: {r['failure']}")
+print("verify --json: one document, failure is null")
+EOF3
+code=0
+"$wret" inspect screens "$work/nonexistent" --json > "$work/err.json" || code=$?
+[ "$code" = 4 ] || fail "inspect on a missing archive should exit 4, got $code"
+python3 - "$work/err.json" <<'EOF4'
+import json, sys
+e = json.load(open(sys.argv[1]))
+if e["code"] != 4 or not e["error"]:
+    sys.exit(f"unexpected error document: {e}")
+print("missing archive: exit 4 and an error document")
+EOF4
+
 echo "== verify a broken replica"
 python3 - "$work/archive" <<'EOF'
 import hashlib, json, pathlib, sys
@@ -104,4 +125,14 @@ EOF
 if "$wret" verify "$work/archive" --cases 4 "${browser_args[@]}"; then
   fail "verify should fail on a tampered archive"
 fi
+code=0
+"$wret" verify "$work/archive" --cases 4 --json "${browser_args[@]}" > "$work/verify-bad.json" 2>/dev/null || code=$?
+[ "$code" = 1 ] || fail "verify --json on a tampered archive should exit 1, got $code"
+python3 - "$work/verify-bad.json" <<'EOF5'
+import json, sys
+r = json.load(open(sys.argv[1]))
+if not (r["failure"] and r["failure"]["reason"]):
+    sys.exit(f"tampered archive: no failure reason in {r}")
+print("verify --json on a tampered archive: exit 1 with a reason")
+EOF5
 echo "PASS: e2e"

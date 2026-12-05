@@ -312,8 +312,27 @@ struct Proxy {
     certs: Certs,
 }
 
+/// Chromium switches that route a browser through the replica proxy at `proxy`
+/// (the caller adds its own `--user-data-dir`).
+fn chromium_args(proxy: SocketAddr, spki: &str) -> Vec<String> {
+    vec![
+        format!("--proxy-server=http://{proxy}"),
+        "--proxy-bypass-list=<-loopback>".to_string(),
+        format!("--ignore-certificate-errors-spki-list={spki}"),
+    ]
+}
+
+/// What `wret serve --json` prints once, when the proxy is listening.
+#[derive(serde::Serialize)]
+struct Listening {
+    listen: String,
+    ca_cert: String,
+    ca_spki_sha256: String,
+    chromium_args: Vec<String>,
+}
+
 /// Runs the proxy until Ctrl-C.
-pub async fn run(archive: &Path, addr: SocketAddr) -> Result<()> {
+pub async fn run(archive: &Path, addr: SocketAddr, json: bool) -> Result<()> {
     let dir = ArchiveDir::open(archive)?;
     let (recorded, _) = dir.load()?;
     let ca = Ca::load_or_create(archive)?;
@@ -322,25 +341,35 @@ pub async fn run(archive: &Path, addr: SocketAddr) -> Result<()> {
         .with_context(|| format!("listen on {addr}"))?;
     let local = listener.local_addr()?;
     let spki = ca.spki_sha256();
-    println!(
-        "serving {} ({} recorded exchanges) as an HTTP proxy on http://{local}",
-        recorded.root_url,
-        recorded.exchanges.len()
-    );
-    println!("CA certificate: {}", ca.cert_path.display());
-    println!("CA SPKI sha256: {spki}");
-    // Chromium honours the SPKI list only with its own --user-data-dir, and sends
-    // localhost traffic past the proxy unless "<-loopback>" is in the bypass list.
-    println!("Chromium:");
-    println!(
-        "  chromium --user-data-dir=$(mktemp -d) --proxy-server=http://{local} --proxy-bypass-list='<-loopback>' --ignore-certificate-errors-spki-list={spki} {}",
-        recorded.root_url
-    );
-    println!(
-        "Other browsers: set the HTTP and HTTPS proxy to {local} and trust {} as a certificate authority.",
-        ca.cert_path.display()
-    );
-    println!("Ctrl-C to stop.");
+    if json {
+        let listening = Listening {
+            listen: local.to_string(),
+            ca_cert: ca.cert_path.display().to_string(),
+            ca_spki_sha256: spki.clone(),
+            chromium_args: chromium_args(local, &spki),
+        };
+        println!("{}", serde_json::to_string(&listening)?);
+    } else {
+        println!(
+            "serving {} ({} recorded exchanges) as an HTTP proxy on http://{local}",
+            recorded.root_url,
+            recorded.exchanges.len()
+        );
+        println!("CA certificate: {}", ca.cert_path.display());
+        println!("CA SPKI sha256: {spki}");
+        // Chromium honours the SPKI list only with its own --user-data-dir, and sends
+        // localhost traffic past the proxy unless "<-loopback>" is in the bypass list.
+        println!("Chromium:");
+        println!(
+            "  chromium --user-data-dir=$(mktemp -d) --proxy-server=http://{local} --proxy-bypass-list='<-loopback>' --ignore-certificate-errors-spki-list={spki} {}",
+            recorded.root_url
+        );
+        println!(
+            "Other browsers: set the HTTP and HTTPS proxy to {local} and trust {} as a certificate authority.",
+            ca.cert_path.display()
+        );
+        println!("Ctrl-C to stop.");
+    }
     let proxy = Arc::new(Proxy {
         dir,
         replica: Replica::new(recorded.exchanges),
@@ -543,6 +572,20 @@ fn text(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chromium_args_route_through_the_proxy() {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 8899));
+        let args = super::chromium_args(addr, "abc=");
+        assert_eq!(
+            args,
+            [
+                "--proxy-server=http://127.0.0.1:8899",
+                "--proxy-bypass-list=<-loopback>",
+                "--ignore-certificate-errors-spki-list=abc=",
+            ]
+        );
+    }
+
     use super::*;
 
     fn exchange(method: &str, url: &str, status: i64, headers: &[(&str, &str)]) -> Exchange {

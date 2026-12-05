@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use crate::failure::Failure;
 use crate::graph::Graph;
 
 /// One recorded request/response pair.
@@ -398,7 +399,7 @@ impl ArchiveDir {
         &self.root
     }
 
-    pub fn open(root: &Path) -> Result<Self> {
+    fn open_unclassified(root: &Path) -> Result<Self> {
         let dir = Self {
             root: root.to_path_buf(),
         };
@@ -408,6 +409,10 @@ impl ArchiveDir {
             root.display()
         );
         Ok(dir)
+    }
+
+    pub fn open(root: &Path) -> Result<Self> {
+        Self::open_unclassified(root).context(Failure::Archive)
     }
 
     /// Stores a body and returns its hash. Writing the same content twice is a no-op.
@@ -431,6 +436,10 @@ impl ArchiveDir {
     }
 
     pub fn load(&self) -> Result<(Archive, Graph)> {
+        self.load_unclassified().context(Failure::Archive)
+    }
+
+    fn load_unclassified(&self) -> Result<(Archive, Graph)> {
         let archive: Archive = read_json(&self.root.join("archive.json"))?;
         if archive.format > FORMAT {
             anyhow::bail!(

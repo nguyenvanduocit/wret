@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, anyhow};
 use proptest::collection::vec;
 use proptest::test_runner::{Config, TestCaseError, TestError, TestRunner};
+use serde::{Serialize, Serializer};
 
 use crate::archive::{ArchiveDir, normalize_url, origins_of};
 use crate::browser::{BrowserOptions, Miss, Misses, Session};
@@ -30,16 +31,33 @@ pub struct Params {
     pub settle: Settle,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct Report {
     pub edges_total: usize,
     pub edges_covered: usize,
     pub states_total: usize,
     pub states_covered: usize,
     /// Minimal failing walk and the reason, if the property failed.
+    #[serde(serialize_with = "serialize_failure")]
     pub failure: Option<(Vec<Action>, String)>,
     pub minor_misses: Vec<Miss>,
     pub body_differs: usize,
+}
+
+/// `{"actions": [...], "reason": "..."}` instead of serde's tuple form.
+fn serialize_failure<S: Serializer>(
+    failure: &Option<(Vec<Action>, String)>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Failure<'a> {
+        actions: &'a [Action],
+        reason: &'a str,
+    }
+    match failure {
+        Some((actions, reason)) => Failure { actions, reason }.serialize(s),
+        None => s.serialize_none(),
+    }
 }
 
 pub async fn run(archive: &Path, browser: &BrowserOptions, params: Params) -> Result<Report> {
@@ -239,4 +257,36 @@ fn max_out_degree(graph: &Graph) -> usize {
         .max()
         .unwrap_or(0)
         .max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(failure: Option<(Vec<Action>, String)>) -> Report {
+        Report {
+            edges_total: 1,
+            edges_covered: 1,
+            states_total: 2,
+            states_covered: 2,
+            failure,
+            minor_misses: Vec::new(),
+            body_differs: 0,
+        }
+    }
+
+    #[test]
+    fn failure_serializes_as_actions_and_reason() -> anyhow::Result<()> {
+        let failing = report(Some((
+            vec![Action::Navigate {
+                url: "http://a/".into(),
+            }],
+            "page differs".into(),
+        )));
+        let v = serde_json::to_value(&failing)?;
+        assert_eq!(v["failure"]["reason"], "page differs");
+        assert_eq!(v["failure"]["actions"][0]["kind"], "navigate");
+        assert!(serde_json::to_value(report(None))?["failure"].is_null());
+        Ok(())
+    }
 }
