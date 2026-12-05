@@ -103,6 +103,33 @@ pub async fn run(
     let dir = ArchiveDir::create(out)?;
     let clock_ms = now_ms();
     let mut session = Session::launch(browser, Some(clock_ms)).await?;
+    // Log in before recording starts: the archive then holds the logged-in
+    // page as the first recording of every request, and no login traffic.
+    let login = async {
+        if should_wait_for_login(
+            browser.headed,
+            browser.profile_dir.is_some(),
+            std::io::stdin().is_terminal(),
+        ) {
+            session.goto(root.as_str()).await?;
+            eprintln!("{LOGIN_PROMPT}");
+            wait_for_enter().await;
+        }
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        r = login => r?,
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("interrupted before exploring");
+            session.close().await?;
+            return Ok(Summary {
+                states: 0,
+                edges: 0,
+                exchanges: 0,
+                report: CaptureReport::default(),
+            });
+        }
+    }
     let recording = session.record(dir.clone()).await?;
     let mut explorer = Explorer {
         session: &session,
@@ -112,11 +139,6 @@ pub async fn run(
         clock_ms,
         // A persistent profile carries the user's login: never wipe it.
         clean_navigation: browser.profile_dir.is_none(),
-        wait_for_login: should_wait_for_login(
-            browser.headed,
-            browser.profile_dir.is_some(),
-            std::io::stdin().is_terminal(),
-        ),
         filter,
         limits: limits.clone(),
         danger: Regex::new(DANGEROUS_LABEL).context("danger regex")?,
@@ -174,8 +196,6 @@ struct Explorer<'a> {
     clock_ms: i64,
     /// Delete cookies and storage before each navigation (see `probe::perform`).
     clean_navigation: bool,
-    /// Pause on the start page until the user presses Enter (manual login).
-    wait_for_login: bool,
     filter: UrlFilter,
     limits: Limits,
     danger: Regex,
@@ -196,11 +216,6 @@ struct Explorer<'a> {
 
 impl Explorer<'_> {
     async fn explore(&mut self, root: &Url) -> Result<()> {
-        if self.wait_for_login {
-            self.session.goto(root.as_str()).await?;
-            eprintln!("{LOGIN_PROMPT}");
-            wait_for_enter().await;
-        }
         let start = Action::Navigate {
             url: root.to_string(),
         };
