@@ -14,6 +14,7 @@ use url::Url;
 use crate::archive::{Archive, ArchiveDir, Exchange, sha256_hex};
 use crate::graph::{Action, Graph, State, StateId};
 use crate::openapi::{build_spec, template_path};
+use crate::sourcemap;
 
 /// Marker file that makes a directory a previous export `write` may replace.
 const MARKER: &str = ".wret-export";
@@ -78,6 +79,16 @@ fn tagged(path: &mut PathBuf, url: &str) {
     path.set_file_name(renamed);
 }
 
+/// `<host>[_<port>]`, sanitized: the folder of a URL's files.
+fn host_dir(url: &Url) -> Option<String> {
+    let host = url.host_str()?;
+    let dir = match url.port() {
+        Some(port) => format!("{host}_{port}"),
+        None => host.to_string(),
+    };
+    Some(dir.chars().map(sanitize_char).collect())
+}
+
 /// Relative file path `assets/<host>[_<port>]/<path>` for a recorded URL.
 /// `None` for anything that is not http(s).
 pub fn asset_path(url: &str) -> Option<PathBuf> {
@@ -85,13 +96,7 @@ pub fn asset_path(url: &str) -> Option<PathBuf> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    let host = parsed.host_str()?;
-    let host_dir = match parsed.port() {
-        Some(port) => format!("{host}_{port}"),
-        None => host.to_string(),
-    };
-    let host_dir: String = host_dir.chars().map(sanitize_char).collect();
-
+    let host_dir = host_dir(&parsed)?;
     let raw_path = parsed.path();
     let mut segments: Vec<String> = raw_path.split('/').filter_map(clean_segment).collect();
     if raw_path.ends_with('/') || segments.is_empty() {
@@ -150,7 +155,20 @@ pub struct Index {
     pub screens: Vec<ScreenEntry>,
     pub apis: Vec<ApiEntry>,
     pub assets: Vec<AssetEntry>,
+    /// Original source files unpacked from source maps. Filled by `write`
+    /// (it needs the map bodies); empty from `index` alone.
+    pub sources: Vec<SourceEntry>,
     pub gaps: Vec<Gap>,
+}
+
+/// One original source file in a source map. When several maps hold the same
+/// path, the first entry's content is the file written; later ones are listed only.
+#[derive(Debug, Serialize)]
+pub struct SourceEntry {
+    /// `sources/<host>/<path>`, relative to the export folder.
+    pub path: String,
+    /// The map's URL, or `inline in <asset url>` for a `data:` map.
+    pub map_url: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -269,6 +287,7 @@ pub fn index(archive: &Archive, graph: &Graph) -> Index {
         screens,
         apis,
         assets: assets(&archive.exchanges),
+        sources: Vec::new(),
         gaps: gaps(archive, graph),
     }
 }
@@ -323,6 +342,75 @@ fn assets(exchanges: &[Exchange]) -> Vec<AssetEntry> {
             })
         })
         .collect()
+}
+
+/// Original sources of every source map that a recorded script or stylesheet
+/// references and the archive holds (recorded 2xx body or `data:` URL), at
+/// `sources/<host of the asset>/<unpacked path>`. Content is `Some` for the
+/// file to write: the first of each path (case-insensitive), unless another
+/// written path needs that path as a directory.
+pub fn sources(
+    exchanges: &[Exchange],
+    body: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Vec<(SourceEntry, Option<String>)> {
+    let recorded = |url: &str| {
+        exchanges
+            .iter()
+            .find(|e| e.url == url && (200..300).contains(&e.status))
+            .and_then(|e| body(e.body.as_deref()?))
+    };
+    let mut maps_seen = HashSet::new();
+    let mut paths_seen = HashSet::new();
+    let mut out = Vec::new();
+    for ex in exchanges
+        .iter()
+        .filter(|e| matches!(e.resource_type.as_str(), "Script" | "Stylesheet"))
+    {
+        let Some(asset) = ex.body.as_deref().and_then(&body) else {
+            continue;
+        };
+        let Some(map_url) = sourcemap::map_url(&ex.url, &ex.headers, &asset) else {
+            continue;
+        };
+        let Some(host) = Url::parse(&ex.url).ok().as_ref().and_then(host_dir) else {
+            continue;
+        };
+        if !maps_seen.insert(map_url.clone()) {
+            continue;
+        }
+        let (map, label) = match sourcemap::decode_data_url(&map_url) {
+            Some(bytes) => (Some(bytes), format!("inline in {}", ex.url)),
+            None => (recorded(&map_url), map_url),
+        };
+        for (unpacked, content) in sourcemap::unpack(&map.unwrap_or_default()) {
+            let mut path = PathBuf::from("sources");
+            path.push(&host);
+            path.extend(
+                unpacked
+                    .iter()
+                    .filter_map(|seg| clean_segment(&seg.to_string_lossy())),
+            );
+            let path = path.to_string_lossy().into_owned();
+            let first = paths_seen.insert(path.to_ascii_lowercase());
+            let entry = SourceEntry {
+                path,
+                map_url: label.clone(),
+            };
+            out.push((entry, first.then_some(content)));
+        }
+    }
+    let dirs: HashSet<String> = out
+        .iter()
+        .filter(|(_, c)| c.is_some())
+        .flat_map(|(e, _)| Path::new(&e.path).ancestors().skip(1))
+        .map(|d| d.to_string_lossy().to_ascii_lowercase())
+        .collect();
+    for (entry, content) in &mut out {
+        if dirs.contains(&entry.path.to_ascii_lowercase()) {
+            *content = None;
+        }
+    }
+    out
 }
 
 fn gap(kind: &str, detail: String, fix: &str) -> Gap {
@@ -431,7 +519,8 @@ pub fn index_md(index: &Index) -> String {
          - `api/openapi.json`: OpenAPI 3.1 of the recorded XHR/fetch traffic; `x-wret-screens` names the screens that call each operation.\n\
          - `api/flows.md`: per user action, the requests it made. `api/auth.md`: auth headers and cookies, values exactly as recorded.\n\
          - `api/examples/<operationId>/`: one recorded `request.json` and `response.json` per operation.\n\
-         - `assets/<host>/<path>`: per URL the first whole success body recorded (else the first body); a query string becomes `~<8 hex>` before the extension, a directory URL `index.html`.\n\n",
+         - `assets/<host>/<path>`: per URL the first whole success body recorded (else the first body); a query string becomes `~<8 hex>` before the extension, a directory URL `index.html`.\n\
+         - `sources/<host>/<path>`: original source files unpacked from the site's source maps (`sourcesContent`); `index.json` `sources` names each file's map. When two maps hold the same path, the first is written and the later ones are only listed.\n\n",
     );
     md.push_str(
         "## Screens\n\n| id | folder | title | url | screenshot |\n|---|---|---|---|---|\n",
@@ -789,7 +878,8 @@ pub fn write(dir: &ArchiveDir, out: &Path, opts: &ExportOptions) -> Result<Index
     check_out(out)?;
     check_apart(dir.root(), out)?;
     let (archive, graph) = dir.load()?;
-    let index = index(&archive, &graph);
+    let mut index = index(&archive, &graph);
+    let sources = sources(&archive.exchanges, |hash| dir.body(hash).ok());
     empty_out(out)?;
     put(
         &out.join(MARKER),
@@ -845,6 +935,12 @@ pub fn write(dir: &ArchiveDir, out: &Path, opts: &ExportOptions) -> Result<Index
     for asset in &index.assets {
         put(&out.join(&asset.file), &dir.body(&asset.body)?)?;
     }
+    for (entry, content) in &sources {
+        if let Some(content) = content {
+            put(&out.join(&entry.path), content.as_bytes())?;
+        }
+    }
+    index.sources = sources.into_iter().map(|(entry, _)| entry).collect();
 
     put(&out.join("INDEX.md"), index_md(&index).as_bytes())?;
     put_json(&out.join("index.json"), &index)?;
@@ -1109,6 +1205,84 @@ mod tests {
             vec![RequestRef::of(&exchanges[2])],
         );
         (archive, graph, files)
+    }
+
+    #[test]
+    fn sources_unpack_maps_first_path_wins() -> anyhow::Result<()> {
+        let map = |content: &str| {
+            format!(
+                r#"{{"sources":["webpack://app/src/a:b.ts","../../x.ts"],"sourcesContent":["{content}",null]}}"#
+            )
+        };
+        let first = map("first");
+        let second = map("second");
+        let inline = "data:application/json;base64,eyJzb3VyY2VzIjpbImEudHMiXSwic291cmNlc0NvbnRlbnQiOlsiQSJdfQ==";
+        let bodies: HashMap<String, Vec<u8>> = [
+            ("one", "x()\n//# sourceMappingURL=one.js.map".to_string()),
+            ("two", "y()\n//# sourceMappingURL=/two.js.map".to_string()),
+            ("css", format!("a{{}}/*# sourceMappingURL={inline} */")),
+            ("first", first),
+            ("second", second),
+        ]
+        .into_iter()
+        .map(|(k, v)| (sha256_hex(k.as_bytes()), v.into_bytes()))
+        .collect();
+        let exchanges = vec![
+            ex("GET", "http://h.test:8080/js/one.js", "Script", "one"),
+            ex("GET", "http://h.test:8080/two.js", "Script", "two"),
+            ex("GET", "http://h.test:8080/s.css", "Stylesheet", "css"),
+            ex("GET", "http://h.test:8080/js/one.js.map", "Other", "first"),
+            ex("GET", "http://h.test:8080/two.js.map", "Other", "second"),
+        ];
+        let got = sources(&exchanges, |h| bodies.get(h).cloned());
+        let got: Vec<(&str, &str, Option<&str>)> = got
+            .iter()
+            .map(|(e, c)| (e.path.as_str(), e.map_url.as_str(), c.as_deref()))
+            .collect();
+        let want = vec![
+            (
+                "sources/h.test_8080/app/src/a_b.ts",
+                "http://h.test:8080/js/one.js.map",
+                Some("first"),
+            ),
+            (
+                "sources/h.test_8080/app/src/a_b.ts",
+                "http://h.test:8080/two.js.map",
+                None,
+            ),
+            (
+                "sources/h.test_8080/a.ts",
+                "inline in http://h.test:8080/s.css",
+                Some("A"),
+            ),
+        ];
+        anyhow::ensure!(got == want, "{got:#?}");
+        Ok(())
+    }
+
+    #[test]
+    fn sources_skip_file_needed_as_directory() -> anyhow::Result<()> {
+        let map = br#"{"sources":["src/x","src/x/y.ts"],"sourcesContent":["X","Y"]}"#;
+        let script = b"//# sourceMappingURL=m.map";
+        let bodies: HashMap<String, Vec<u8>> = [
+            (sha256_hex(b"s"), script.to_vec()),
+            (sha256_hex(b"m"), map.to_vec()),
+        ]
+        .into_iter()
+        .collect();
+        let exchanges = vec![
+            ex("GET", "https://a.test/s.js", "Script", "s"),
+            ex("GET", "https://a.test/m.map", "Other", "m"),
+        ];
+        let got = sources(&exchanges, |h| bodies.get(h).cloned());
+        let written: Vec<&str> = got
+            .iter()
+            .filter(|(_, c)| c.is_some())
+            .map(|(e, _)| e.path.as_str())
+            .collect();
+        anyhow::ensure!(written == ["sources/a.test/src/x/y.ts"], "{got:?}");
+        anyhow::ensure!(got.len() == 2);
+        Ok(())
     }
 
     #[test]

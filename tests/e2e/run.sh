@@ -82,6 +82,13 @@ grep -q '/more.json' "$work/out/api/flows.md" || fail "flows.md does not mention
 cmp -s "$work/out/assets/127.0.0.1_$port/app.js" "$here/site/app.js" || fail "exported app.js differs from the served file"
 echo "export folder has the index, screens, flows and assets"
 
+echo "== source maps"
+src="$work/out/sources/127.0.0.1_$port/app/src/app.ts"
+[ -f "$src" ] || fail "export wrote no original source $src"
+grep -q 'original app source' "$src" || fail "$src lacks the original source"
+grep -q 'app.js.map' "$work/out/api/openapi.json" && fail "the source map fetch is listed as an API"
+echo "original source unpacked from app.js.map; the map is not an API"
+
 echo "== serve --json"
 "$wret" serve "$work/archive" --port "$((port + 2))" --json > "$work/serve.out" 2>/dev/null & serve_pid=$!
 pids+=($serve_pid)

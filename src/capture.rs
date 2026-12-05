@@ -10,12 +10,13 @@ use regex::Regex;
 use serde::Serialize;
 use url::Url;
 
-use crate::archive::{Archive, ArchiveDir, CaptureReport, FORMAT, RequestRef};
+use crate::archive::{Archive, ArchiveDir, CaptureReport, Exchange, FORMAT, RequestRef};
 use crate::browser::{BrowserOptions, Recording, Session};
 use crate::failure::Failure;
 use crate::filter::UrlFilter;
 use crate::graph::{Action, Graph, StateId};
 use crate::probe::{self, Settle};
+use crate::sourcemap;
 
 /// Clicks skipped by default: labels that usually change data on the server.
 const DANGEROUS_LABEL: &str = r"(?i)\b(delete|remove|log ?out|sign ?out|unsubscribe|deactivate|cancel (account|subscription)|pay|purchase|buy|checkout|place order|submit|send)\b|xóa|đăng xuất|thanh toán|mua";
@@ -30,6 +31,17 @@ pub struct Limits {
     pub click_everything: bool,
     /// Save a full-page PNG of every new state.
     pub screenshots: bool,
+    pub sourcemaps: SourceMaps,
+}
+
+/// Which source maps capture fetches after exploring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceMaps {
+    Off,
+    /// Maps of scripts and stylesheets the exploration scope allows.
+    InScope,
+    /// Maps of every recorded script and stylesheet, third parties included.
+    All,
 }
 
 #[derive(Serialize)]
@@ -77,6 +89,7 @@ pub async fn run(
             Ok(())
         }
     };
+    let fetched = explorer.fetch_sourcemaps().await;
     let graph = std::mem::take(&mut explorer.graph);
     let mut report = std::mem::take(&mut explorer.report);
     // Let the last responses land before saving.
@@ -91,7 +104,7 @@ pub async fn run(
         format: FORMAT,
         root_url: root.to_string(),
         clock_ms: Some(clock_ms),
-        exchanges: recording.snapshot(),
+        exchanges: relabel_maps(recording.snapshot(), &fetched),
         report: Some(report.clone()),
     };
     dir.save(&archive, &graph)?;
@@ -160,6 +173,68 @@ impl Explorer<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Fetches, from the page, the source maps that recorded scripts and
+    /// stylesheets reference and that are not recorded yet, so the recording
+    /// picks them up. Maps still not recorded go to `sourcemaps_missing`.
+    /// Returns the URLs fetched.
+    async fn fetch_sourcemaps(&mut self) -> Vec<String> {
+        if self.limits.sourcemaps == SourceMaps::Off {
+            return Vec::new();
+        }
+        let recorded = self.recording.snapshot();
+        let wanted = self.wanted_maps(&recorded);
+        if wanted.is_empty() {
+            return wanted;
+        }
+        eprintln!("fetching {} source maps", wanted.len());
+        let js = format!(
+            "Promise.all({}.map(u => fetch(u, {{mode: 'no-cors'}}).then(() => true, () => false)))",
+            serde_json::to_string(&wanted).unwrap_or_default()
+        );
+        if let Err(e) = self.session.eval::<Vec<bool>>(&js).await {
+            eprintln!("fetch source maps: {e:#}");
+        }
+        let settle = self.limits.settle;
+        let slow = self.session.settle(settle.quiet, settle.max).await;
+        self.report.slow.extend(slow);
+        let recorded = self.recording.snapshot();
+        let have = held(&recorded);
+        self.report.sourcemaps_missing.extend(
+            wanted
+                .iter()
+                .filter(|u| !have.contains(u.as_str()))
+                .cloned(),
+        );
+        wanted
+    }
+
+    /// External map URLs referenced by recorded scripts and stylesheets (in
+    /// scope unless `SourceMaps::All`) that the recording does not hold.
+    fn wanted_maps(&self, recorded: &[Exchange]) -> Vec<String> {
+        let have = held(recorded);
+        let mut wanted = Vec::new();
+        for ex in recorded
+            .iter()
+            .filter(|e| matches!(e.resource_type.as_str(), "Script" | "Stylesheet"))
+        {
+            let in_scope = Url::parse(&ex.url).is_ok_and(|u| self.filter.allows(&u));
+            if self.limits.sourcemaps != SourceMaps::All && !in_scope {
+                continue;
+            }
+            let Some(body) = ex.body.as_deref().and_then(|h| self.dir.body(h).ok()) else {
+                continue;
+            };
+            let Some(url) = sourcemap::map_url(&ex.url, &ex.headers, &body) else {
+                continue;
+            };
+            if url.starts_with("data:") || have.contains(url.as_str()) || wanted.contains(&url) {
+                continue;
+            }
+            wanted.push(url);
+        }
+        wanted
     }
 
     /// Writes the archive as it stands, so an interrupted capture keeps its work.
@@ -365,6 +440,26 @@ impl Explorer<'_> {
     }
 }
 
+/// URLs the recording holds a whole success body for.
+fn held(recorded: &[Exchange]) -> HashSet<&str> {
+    recorded
+        .iter()
+        .filter(|e| e.body.is_some() && (200..300).contains(&e.status))
+        .map(|e| e.url.as_str())
+        .collect()
+}
+
+/// Source maps capture fetched itself are not the site's API calls: their
+/// exchanges (CDP labels them `Fetch` or `Xhr`) become `Other`.
+fn relabel_maps(mut exchanges: Vec<Exchange>, fetched: &[String]) -> Vec<Exchange> {
+    for ex in &mut exchanges {
+        if matches!(ex.resource_type.as_str(), "Fetch" | "Xhr") && fetched.contains(&ex.url) {
+            ex.resource_type = "Other".into();
+        }
+    }
+    exchanges
+}
+
 fn dedup(urls: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     urls.into_iter()
@@ -378,4 +473,39 @@ fn now_ms() -> i64 {
         .ok()
         .and_then(|d| i64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ex(url: &str, kind: &str) -> Exchange {
+        Exchange {
+            method: "GET".into(),
+            url: url.into(),
+            resource_type: kind.into(),
+            variant: None,
+            request_body: None,
+            request_headers: vec![],
+            status: 200,
+            headers: vec![],
+            body: None,
+        }
+    }
+
+    #[test]
+    fn relabel_maps_only_touches_fetched_api_exchanges() -> anyhow::Result<()> {
+        let fetched = vec!["https://a.test/app.js.map".to_string()];
+        let got = relabel_maps(
+            vec![
+                ex("https://a.test/app.js.map", "Xhr"),
+                ex("https://a.test/api", "Fetch"),
+                ex("https://a.test/app.js", "Script"),
+            ],
+            &fetched,
+        );
+        let kinds: Vec<&str> = got.iter().map(|e| e.resource_type.as_str()).collect();
+        anyhow::ensure!(kinds == ["Other", "Fetch", "Script"], "{kinds:?}");
+        Ok(())
+    }
 }

@@ -18,6 +18,7 @@ mod inspect;
 mod openapi;
 mod probe;
 mod serve;
+mod sourcemap;
 mod verify;
 
 use std::net::IpAddr;
@@ -144,6 +145,12 @@ struct CaptureArgs {
     /// Do not save a screenshot of each state
     #[arg(long)]
     no_screenshots: bool,
+    /// Do not fetch the source maps scripts and stylesheets reference
+    #[arg(long, conflicts_with = "sourcemaps_all")]
+    no_sourcemaps: bool,
+    /// Also fetch source maps of out-of-scope (third-party) scripts and stylesheets
+    #[arg(long)]
+    sourcemaps_all: bool,
     #[command(flatten)]
     settle: SettleArgs,
     #[command(flatten)]
@@ -378,6 +385,11 @@ async fn capture(args: CaptureArgs, json: bool) -> Result<ExitCode> {
         settle: args.settle.settle(),
         click_everything: args.click_everything,
         screenshots: !args.no_screenshots,
+        sourcemaps: match (args.no_sourcemaps, args.sourcemaps_all) {
+            (true, _) => capture::SourceMaps::Off,
+            (_, true) => capture::SourceMaps::All,
+            _ => capture::SourceMaps::InScope,
+        },
     };
     let s = capture::run(
         &args.url,
