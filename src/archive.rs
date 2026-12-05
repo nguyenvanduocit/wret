@@ -88,6 +88,8 @@ pub struct CaptureReport {
     pub hit_state_limit: bool,
     pub slow: Vec<String>,
     pub failed: Vec<String>,
+    /// Same-origin links left out by `--include`/`--exclude` or the default
+    /// deny list. Links to other origins are not listed.
     pub excluded: Vec<String>,
     pub sourcemaps_missing: Vec<String>,
 }

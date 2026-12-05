@@ -13,7 +13,7 @@ use url::Url;
 use crate::archive::{Archive, ArchiveDir, CaptureReport, Exchange, FORMAT, RequestRef};
 use crate::browser::{BrowserOptions, Recording, Session};
 use crate::failure::Failure;
-use crate::filter::UrlFilter;
+use crate::filter::{Scope, UrlFilter};
 use crate::graph::{Action, Graph, StateId};
 use crate::probe::{self, Settle};
 use crate::sourcemap;
@@ -339,9 +339,15 @@ impl Explorer<'_> {
                 }
                 continue;
             }
-            if !Url::parse(&c.url).is_ok_and(|u| self.filter.allows(&u)) {
-                self.report.excluded.push(c.url.clone());
-                continue;
+            match Url::parse(&c.url).map(|u| self.filter.scope(&u)) {
+                Ok(Scope::In) => {}
+                // Only links the flags could bring into scope are reported;
+                // other origins are never explored.
+                Ok(Scope::Excluded) => {
+                    self.report.excluded.push(c.url.clone());
+                    continue;
+                }
+                Ok(Scope::OffOrigin) | Err(_) => continue,
             }
             // Click each link target once, as a user would: single-page apps
             // (Next.js <Link>, React Router) navigate client-side and fetch

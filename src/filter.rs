@@ -20,6 +20,17 @@ const DEFAULT_EXCLUDES: &[&str] = &[
     r"(?i)/wp-admin(/|$)",
 ];
 
+/// Where a URL stands relative to the exploration scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Same origin, passes `--include` (if any) and no `--exclude`.
+    In,
+    /// Another origin or a non-HTTP scheme: never explored, whatever the flags.
+    OffOrigin,
+    /// Same origin, rejected by `--include`/`--exclude` or the default deny list.
+    Excluded,
+}
+
 /// Decides whether a page URL is inside the exploration scope.
 #[derive(Debug, Clone)]
 pub struct UrlFilter {
@@ -61,14 +72,20 @@ impl UrlFilter {
 
     /// Same origin as the root, passes `--include` (if any) and no `--exclude`.
     pub fn allows(&self, url: &Url) -> bool {
+        self.scope(url) == Scope::In
+    }
+
+    pub fn scope(&self, url: &Url) -> Scope {
         if !matches!(url.scheme(), "http" | "https") || url.origin() != self.origin {
-            return false;
+            return Scope::OffOrigin;
         }
         let s = url.as_str();
-        if !self.includes.is_empty() && !self.includes.iter().any(|r| r.is_match(s)) {
-            return false;
+        let included = self.includes.is_empty() || self.includes.iter().any(|r| r.is_match(s));
+        if included && !self.excludes.iter().any(|r| r.is_match(s)) {
+            Scope::In
+        } else {
+            Scope::Excluded
         }
-        !self.excludes.iter().any(|r| r.is_match(s))
     }
 }
 
@@ -91,6 +108,19 @@ mod tests {
         let open = UrlFilter::new(&root, &["/docs".into()], &[], false)?;
         assert!(open.allows(&Url::parse("https://example.com/docs/login")?));
         assert!(!open.allows(&Url::parse("https://example.com/blog")?));
+        Ok(())
+    }
+
+    #[test]
+    fn scope_separates_off_origin_from_excluded() -> Result<()> {
+        let root = Url::parse("https://example.com/")?;
+        let f = UrlFilter::new(&root, &["/docs".into()], &[], true)?;
+        let scope = |u: &str| Url::parse(u).map(|u| f.scope(&u));
+        assert_eq!(scope("https://example.com/docs/a")?, Scope::In);
+        assert_eq!(scope("https://example.com/docs/login")?, Scope::Excluded);
+        assert_eq!(scope("https://example.com/blog")?, Scope::Excluded);
+        assert_eq!(scope("https://other.com/docs")?, Scope::OffOrigin);
+        assert_eq!(scope("mailto:a@example.com")?, Scope::OffOrigin);
         Ok(())
     }
 }

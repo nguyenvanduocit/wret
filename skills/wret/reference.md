@@ -57,7 +57,9 @@ Errors from any command with `--json`:
 }
 ```
 
-`slow`, `failed`, `excluded`, `sourcemaps_missing` are URL lists.
+`slow`, `failed`, `excluded`, `sourcemaps_missing` are URL lists. `excluded` holds
+same-origin links left out by `--include`/`--exclude` or the default deny list;
+links to other origins are never explored and not listed.
 
 ### verify: `Report`
 

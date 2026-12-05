@@ -53,6 +53,17 @@ if missing:
 print("all expected resources recorded")
 EOF
 
+echo "== excluded lists only same-origin links the flags can bring in"
+python3 - "$work/archive/archive.json" <<'EOF'
+import json, sys
+excluded = json.load(open(sys.argv[1]))["report"]["excluded"]
+if not any(u.endswith("/login") for u in excluded):
+    sys.exit(f"/login (default deny list) not in excluded: {excluded}")
+if any("example.invalid" in u for u in excluded):
+    sys.exit(f"off-origin link listed as excluded: {excluded}")
+print("excluded holds /login, not the off-origin link")
+EOF
+
 echo "== calls recorded"
 python3 - "$work/archive/graph.json" <<'EOF'
 import json, sys
