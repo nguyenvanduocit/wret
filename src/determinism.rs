@@ -60,15 +60,15 @@ const PAGE_DETERMINISM_JS: &str = r#"
 /// Inserts `<script>{script}</script>` right after the opening `<head …>` tag, or after
 /// the meta that declares the encoding when one opens the head (browsers read the
 /// charset from the first 1024 bytes only, so the script must not push it out); without
-/// `<head>`, after `<html …>`; without either, at the start (after a UTF-8 BOM).
-/// Bytes are scanned, not decoded.
+/// `<head>`, after `<html …>`; without either, after the prologue (UTF-8 BOM,
+/// whitespace, comments, doctype: a script before the doctype would put the page in
+/// quirks mode) and any encoding meta that follows it. Bytes are scanned, not decoded.
 pub fn inject_script(html: &[u8], script: &str) -> Vec<u8> {
     let at = match open_tag(html, b"head") {
         Some((_, end)) => after_encoding_meta(html, end),
         None => match open_tag(html, b"html") {
             Some((_, end)) => end,
-            None if html.starts_with(BOM) => BOM.len(),
-            None => 0,
+            None => after_encoding_meta(html, prologue_end(html)),
         },
     };
     let tag = format!("<script>{script}</script>");
@@ -96,6 +96,29 @@ pub fn strip_csp_meta(html: &[u8]) -> Vec<u8> {
     out
 }
 
+/// End of what may come before the first element: a UTF-8 BOM, then any run of
+/// whitespace, comments and the doctype.
+fn prologue_end(html: &[u8]) -> usize {
+    let mut i = if html.starts_with(BOM) { BOM.len() } else { 0 };
+    loop {
+        let rest = &html[i..];
+        let starts = |p: &[u8]| rest.len() >= p.len() && rest[..p.len()].eq_ignore_ascii_case(p);
+        let skip = if rest.first().is_some_and(u8::is_ascii_whitespace) {
+            Some(1)
+        } else if starts(b"<!--") {
+            rest.windows(3).position(|w| w == b"-->").map(|n| n + 3)
+        } else if starts(b"<!doctype") {
+            rest.iter().position(|&c| c == b'>').map(|n| n + 1)
+        } else {
+            None
+        };
+        match skip {
+            Some(n) => i += n,
+            None => return i,
+        }
+    }
+}
+
 /// Where the script goes inside a head that starts at `head_end`: after the last
 /// encoding-declaring meta seen before the first `<script`, `<link`, `<style` or
 /// `</head`; `head_end` when there is none.
@@ -116,7 +139,9 @@ fn after_encoding_meta(html: &[u8], head_end: usize) -> usize {
             }
             continue;
         }
-        match open_tag(rest, b"meta") {
+        // Only a tag starting here can be the meta: searching all of `rest` at every
+        // `<` would make the scan quadratic.
+        match open_tag(rest, b"meta").filter(|_| starts(b"<meta")) {
             Some((0, end)) => {
                 if declares_encoding(&rest[..end]) {
                     at = start + end;
@@ -252,6 +277,59 @@ mod tests {
         let out = inject_script(b"\xEF\xBB\xBFhello", "S");
         assert_eq!(out, b"\xEF\xBB\xBF<script>S</script>hello");
         assert_eq!(inject_script(b"hi", "S"), b"<script>S</script>hi");
+    }
+
+    #[test]
+    fn without_head_or_html_the_script_follows_the_doctype() {
+        let out = inject_script(b"<!doctype html><title>x</title>", "S");
+        assert_eq!(out, b"<!doctype html><script>S</script><title>x</title>");
+        let out = inject_script(b"<!-- c -->\n<!DOCTYPE html>\n<title>x</title>", "S");
+        assert_eq!(
+            out,
+            b"<!-- c -->\n<!DOCTYPE html>\n<script>S</script><title>x</title>"
+        );
+        let out = inject_script(b"\xEF\xBB\xBF <!doctype html>\xFF<p>", "S");
+        assert_eq!(
+            out,
+            b"\xEF\xBB\xBF <!doctype html><script>S</script>\xFF<p>"
+        );
+    }
+
+    #[test]
+    fn without_head_or_html_the_script_follows_a_leading_charset_meta() {
+        let out = inject_script(br#"<!doctype html><meta charset="utf-8"><title>x"#, "S");
+        assert_eq!(
+            out,
+            br#"<!doctype html><meta charset="utf-8"><script>S</script><title>x"#
+        );
+    }
+
+    #[test]
+    fn a_comment_holding_a_meta_is_skipped() {
+        let html = b"<head><!-- <meta charset=x> --><meta charset=utf-8><title>t";
+        assert_eq!(
+            inject_script(html, "S"),
+            b"<head><!-- <meta charset=x> --><meta charset=utf-8><script>S</script><title>t"
+        );
+        let html = b"<head><!-- <meta charset=x> -->";
+        assert_eq!(
+            inject_script(html, "S"),
+            b"<head><script>S</script><!-- <meta charset=x> -->"
+        );
+    }
+
+    #[test]
+    fn uppercase_script_and_end_of_head_stop_the_scan() {
+        let html = b"<head><SCRIPT>a</SCRIPT><meta charset=utf-8>";
+        assert_eq!(
+            inject_script(html, "S"),
+            b"<head><script>S</script><SCRIPT>a</SCRIPT><meta charset=utf-8>"
+        );
+        let html = b"<head></head><body><meta charset=utf-8>";
+        assert_eq!(
+            inject_script(html, "S"),
+            b"<head><script>S</script></head><body><meta charset=utf-8>"
+        );
     }
 
     #[test]
