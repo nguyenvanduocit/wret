@@ -163,7 +163,7 @@ impl Explorer<'_> {
             root_url: self.root_url.clone(),
             clock_ms: Some(self.clock_ms),
             exchanges: self.recording.snapshot(),
-            report: None,
+            report: Some(self.report.clone()),
         };
         self.dir.save(&archive, &self.graph)
     }
