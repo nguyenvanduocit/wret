@@ -225,7 +225,10 @@ impl Session {
                             .lock()
                             .ok()
                             .and_then(|m| m.get(&id).map(|r| r.url.clone()));
-                        if let (Some(url), Ok(mut list)) = (url, failed_urls.lock()) {
+                        // ERR_ABORTED (a navigation cutting off requests) is not a failure.
+                        if e.canceled != Some(true)
+                            && let (Some(url), Ok(mut list)) = (url, failed_urls.lock())
+                        {
                             list.push(url);
                         }
                         (id, None)

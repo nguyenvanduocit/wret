@@ -168,13 +168,20 @@ impl Explorer<'_> {
         self.dir.save(&archive, &self.graph)
     }
 
-    async fn perform(&self, action: &Action) -> Result<()> {
+    async fn perform(&mut self, action: &Action) -> Result<()> {
         let clean = if self.clean_navigation {
             self.recording.origins()
         } else {
             Vec::new()
         };
-        probe::perform(self.session, action, self.limits.settle, &clean).await
+        let slow = probe::perform(self.session, action, self.limits.settle, &clean).await?;
+        self.report.slow = dedup(
+            std::mem::take(&mut self.report.slow)
+                .into_iter()
+                .chain(slow)
+                .collect(),
+        );
+        Ok(())
     }
 
     /// In-scope actions available in `state`: clicks first (they need the tab
