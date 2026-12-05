@@ -9,6 +9,7 @@
 mod archive;
 mod browser;
 mod capture;
+mod export;
 mod filter;
 mod graph;
 mod openapi;
