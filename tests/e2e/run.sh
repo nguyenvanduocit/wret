@@ -130,6 +130,13 @@ if not d["listen"] or not d["chromium_args"]:
 print("serve --json: stdout is exactly one JSON document")
 EOF6
 
+echo "== capture ignores a request that never finishes"
+"$wret" capture "http://127.0.0.1:$port/hang.html" -o "$work/hang-archive" "${browser_args[@]}" 2> "$work/hang.log" \
+  || { cat "$work/hang.log" >&2; fail "capture of a long-poll page failed"; }
+grep -q "never finishes loading, ignored from now on: http://127.0.0.1:$port/hang" "$work/hang.log" \
+  || fail "capture did not report the never-finishing /hang request"
+echo "capture: a long-poll request is ignored after the settle timeout"
+
 stop_servers
 curl -sf "http://127.0.0.1:$port/" >/dev/null && fail "fixture server still up"
 
