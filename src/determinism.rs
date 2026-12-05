@@ -57,14 +57,19 @@ const PAGE_DETERMINISM_JS: &str = r#"
   };
 "#;
 
-/// Inserts `<script>{script}</script>` right after the opening `<head …>` tag; without
+/// Inserts `<script>{script}</script>` right after the opening `<head …>` tag, or after
+/// the meta that declares the encoding when one opens the head (browsers read the
+/// charset from the first 1024 bytes only, so the script must not push it out); without
 /// `<head>`, after `<html …>`; without either, at the start (after a UTF-8 BOM).
 /// Bytes are scanned, not decoded.
 pub fn inject_script(html: &[u8], script: &str) -> Vec<u8> {
-    let at = match open_tag(html, b"head").or_else(|| open_tag(html, b"html")) {
-        Some((_, end)) => end,
-        None if html.starts_with(BOM) => BOM.len(),
-        None => 0,
+    let at = match open_tag(html, b"head") {
+        Some((_, end)) => after_encoding_meta(html, end),
+        None => match open_tag(html, b"html") {
+            Some((_, end)) => end,
+            None if html.starts_with(BOM) => BOM.len(),
+            None => 0,
+        },
     };
     let tag = format!("<script>{script}</script>");
     let mut out = Vec::with_capacity(html.len() + tag.len());
@@ -89,6 +94,45 @@ pub fn strip_csp_meta(html: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(&html[from..]);
     out
+}
+
+/// Where the script goes inside a head that starts at `head_end`: after the last
+/// encoding-declaring meta seen before the first `<script`, `<link`, `<style` or
+/// `</head`; `head_end` when there is none.
+fn after_encoding_meta(html: &[u8], head_end: usize) -> usize {
+    let mut at = head_end;
+    let mut i = head_end;
+    while let Some(off) = html[i..].iter().position(|&c| c == b'<') {
+        let start = i + off;
+        let rest = &html[start..];
+        let starts = |p: &[u8]| rest.len() >= p.len() && rest[..p.len()].eq_ignore_ascii_case(p);
+        if starts(b"<script") || starts(b"<link") || starts(b"<style") || starts(b"</head") {
+            break;
+        }
+        if starts(b"<!--") {
+            match rest.windows(3).position(|w| w == b"-->") {
+                Some(n) => i = start + n + 3,
+                None => break,
+            }
+            continue;
+        }
+        match open_tag(rest, b"meta") {
+            Some((0, end)) => {
+                if declares_encoding(&rest[..end]) {
+                    at = start + end;
+                }
+                i = start + end;
+            }
+            _ => i = start + 1,
+        }
+    }
+    at
+}
+
+fn declares_encoding(meta: &[u8]) -> bool {
+    let lower = meta.to_ascii_lowercase();
+    let has = |needle: &[u8]| lower.windows(needle.len()).any(|w| w == needle);
+    has(b"charset") || (has(b"http-equiv") && has(b"content-type"))
 }
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
@@ -148,6 +192,46 @@ mod tests {
         assert_eq!(
             out,
             b"<!doctype html><HEAD lang=x><script>S</script><title>t</title>"
+        );
+    }
+
+    #[test]
+    fn script_follows_the_charset_meta_that_opens_the_head() {
+        let out = inject_script(b"<head>\n<meta charset=utf-8><title>t</title>", "S");
+        assert_eq!(
+            out,
+            b"<head>\n<meta charset=utf-8><script>S</script><title>t</title>"
+        );
+        let out = inject_script(
+            br#"<head><META http-equiv="Content-Type" content="text/html"><meta name="a"><title>t"#,
+            "S",
+        );
+        assert_eq!(
+            out,
+            br#"<head><META http-equiv="Content-Type" content="text/html"><script>S</script><meta name="a"><title>t"#
+        );
+    }
+
+    #[test]
+    fn a_meta_after_a_script_does_not_move_the_insertion() {
+        let html = b"<head><script src=a></script><meta charset=utf-8>";
+        assert_eq!(
+            inject_script(html, "S"),
+            b"<head><script>S</script><script src=a></script><meta charset=utf-8>"
+        );
+        let html = b"<head><link rel=x><meta charset=utf-8>";
+        assert_eq!(
+            inject_script(html, "S"),
+            b"<head><script>S</script><link rel=x><meta charset=utf-8>"
+        );
+    }
+
+    #[test]
+    fn a_meta_without_encoding_keeps_the_script_after_head() {
+        let html = b"<head><meta name=viewport content=w><title>t</title>";
+        assert_eq!(
+            inject_script(html, "S"),
+            b"<head><script>S</script><meta name=viewport content=w><title>t</title>"
         );
     }
 
