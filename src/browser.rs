@@ -27,8 +27,8 @@ use serde::de::DeserializeOwned;
 use tokio::task::JoinHandle;
 
 use crate::archive::{
-    ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, origins_of, parse_range, range_reply,
-    request_variant, sha256_hex,
+    ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, RequestRef, origins_of, parse_range,
+    range_reply, request_variant, sha256_hex,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -111,6 +111,8 @@ pub struct Session {
     /// and were still loading when a settle timed out. Later settles ignore them
     /// instead of waiting the full timeout every time.
     persistent: Mutex<HashSet<String>>,
+    /// URLs of requests that failed to load, until `take_failed` drains them.
+    failed: Arc<Mutex<Vec<String>>>,
 }
 
 /// A request the page is waiting for.
@@ -189,6 +191,7 @@ impl Session {
             page,
             inflight: Arc::default(),
             persistent: Mutex::default(),
+            failed: Arc::default(),
         };
         session.track_inflight().await?;
         Ok(session)
@@ -199,6 +202,7 @@ impl Session {
         let mut done = self.page.event_listener::<EventLoadingFinished>().await?;
         let mut failed = self.page.event_listener::<EventLoadingFailed>().await?;
         let inflight = self.inflight.clone();
+        let failed_urls = self.failed.clone();
         self.tasks.push(tokio::spawn(async move {
             loop {
                 // `biased`: the three listeners are separate channels. Events are
@@ -215,7 +219,17 @@ impl Session {
                         (e.request_id.inner().clone(), (!streaming).then_some(request))
                     }
                     Some(e) = done.next() => (e.request_id.inner().clone(), None),
-                    Some(e) = failed.next() => (e.request_id.inner().clone(), None),
+                    Some(e) = failed.next() => {
+                        let id = e.request_id.inner().clone();
+                        let url = inflight
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&id).map(|r| r.url.clone()));
+                        if let (Some(url), Ok(mut list)) = (url, failed_urls.lock()) {
+                            list.push(url);
+                        }
+                        (id, None)
+                    }
                     else => break,
                 };
                 if let Ok(mut map) = inflight.lock() {
@@ -311,14 +325,14 @@ impl Session {
     /// At a timeout, open requests that may stay open by design (long-poll,
     /// streaming) are remembered and ignored from then on; slow ones of a kind
     /// that always finishes are reported and waited for again next time.
-    pub async fn settle(&self, quiet: Duration, max: Duration) {
+    pub async fn settle(&self, quiet: Duration, max: Duration) -> Vec<String> {
         let start = Instant::now();
         let mut idle_since = Instant::now();
         while start.elapsed() < max {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if self.pending().is_empty() {
                 if idle_since.elapsed() >= quiet {
-                    return;
+                    return Vec::new();
                 }
             } else {
                 idle_since = Instant::now();
@@ -340,6 +354,15 @@ impl Session {
                 first.url
             );
         }
+        slow.into_iter().map(|r| r.url).collect()
+    }
+
+    /// URLs of requests that failed to load since the last call.
+    pub fn take_failed(&self) -> Vec<String> {
+        self.failed
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
     }
 
     /// In-flight requests whose URL is not known to be persistent.
@@ -420,21 +443,36 @@ impl Session {
 
 /// Exchanges recorded so far, shared with the recording task.
 #[derive(Debug, Clone, Default)]
-pub struct Recording(Arc<Mutex<Vec<(u64, Exchange)>>>);
+pub struct Recording {
+    exchanges: Arc<Mutex<Vec<(u64, Exchange)>>>,
+    /// Every exchange pushed since the last `take_log`, duplicates included.
+    log: Arc<Mutex<Vec<(u64, RequestRef)>>>,
+}
 
 impl Recording {
     pub fn snapshot(&self) -> Vec<Exchange> {
-        self.0
+        self.exchanges
             .lock()
             .map(|v| v.iter().map(|(_, e)| e.clone()).collect())
             .unwrap_or_default()
     }
     /// Origins of everything recorded so far.
     pub fn origins(&self) -> Vec<String> {
-        self.0
+        self.exchanges
             .lock()
             .map(|v| origins_of(v.iter().map(|(_, e)| e.url.as_str())))
             .unwrap_or_default()
+    }
+    /// Drains the requests of every exchange pushed since the last call, in
+    /// event order, including ones `push` deduplicated out of the archive.
+    pub fn take_log(&self) -> Vec<RequestRef> {
+        let mut log = self
+            .log
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        log.sort_by_key(|(seq, _)| *seq);
+        log.into_iter().map(|(_, r)| r).collect()
     }
     /// Inserts the exchange at its place in event order (`seq`). Of two equal
     /// exchanges (same request, same response; headers are ignored: `Date` and
@@ -457,7 +495,10 @@ impl Recording {
                 &ex.body,
             )
         };
-        let Ok(mut v) = self.0.lock() else {
+        if let Ok(mut log) = self.log.lock() {
+            log.push((seq, RequestRef::of(&ex)));
+        }
+        let Ok(mut v) = self.exchanges.lock() else {
             return;
         };
         if let Some(at) = v.iter().position(|(_, o)| same(o)) {
@@ -544,7 +585,7 @@ async fn record_one(
         resource_type: format!("{:?}", event.resource_type),
         variant: request_variant(&request_headers(req)),
         request_body,
-        request_headers: vec![],
+        request_headers: request_headers(req),
         status,
         headers: event
             .response_headers
@@ -785,6 +826,33 @@ fn find_cloakbrowser() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exchange(url: &str, body: &str) -> Exchange {
+        Exchange {
+            method: "GET".into(),
+            url: url.into(),
+            resource_type: "Fetch".into(),
+            variant: None,
+            request_body: None,
+            request_headers: vec![],
+            status: 200,
+            headers: vec![],
+            body: Some(body.into()),
+        }
+    }
+
+    #[test]
+    fn take_log_keeps_duplicates_in_seq_order() {
+        let rec = Recording::default();
+        rec.push(2, exchange("http://h/a", "x"));
+        rec.push(1, exchange("http://h/b", "y"));
+        rec.push(3, exchange("http://h/a", "x"));
+        let kept: Vec<String> = rec.snapshot().into_iter().map(|e| e.url).collect();
+        assert_eq!(kept, ["http://h/b", "http://h/a"]);
+        let log: Vec<String> = rec.take_log().into_iter().map(|r| r.url).collect();
+        assert_eq!(log, ["http://h/b", "http://h/a", "http://h/a"]);
+        assert!(rec.take_log().is_empty());
+    }
 
     #[test]
     fn launch_args_carry_no_dashes_because_chromiumoxide_adds_them() {

@@ -248,22 +248,22 @@ async fn capture(args: CaptureArgs) -> Result<ExitCode> {
         s.exchanges,
         args.output.display()
     );
-    if s.hit_state_limit {
+    if s.report.hit_state_limit {
         println!(
             "stopped at --max-states {}; more states exist",
             args.max_states
         );
     }
-    if s.skipped_dangerous > 0 {
+    if s.report.skipped_dangerous > 0 {
         println!(
             "skipped {} clicks on data-changing labels (use --click-everything to include)",
-            s.skipped_dangerous
+            s.report.skipped_dangerous
         );
     }
-    if s.unreachable > 0 {
+    if s.report.unreachable > 0 {
         println!(
             "{} times a recorded state could not be reached again (non-deterministic UI)",
-            s.unreachable
+            s.report.unreachable
         );
     }
     Ok(ExitCode::SUCCESS)

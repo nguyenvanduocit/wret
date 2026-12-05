@@ -87,10 +87,6 @@ impl Graph {
     }
 
     /// Keeps the requests of the first traversal of `(from, action)`; later ones are ignored.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first caller arrives with the capture calls task")
-    )]
     pub fn record_calls(
         &mut self,
         from: Option<StateId>,
@@ -108,10 +104,6 @@ impl Graph {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first caller arrives with the capture calls task")
-    )]
     pub fn calls_for(&self, from: Option<StateId>, action: &Action) -> Option<&Calls> {
         self.calls
             .iter()

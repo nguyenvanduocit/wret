@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use url::Url;
 
-use crate::archive::{Archive, ArchiveDir, FORMAT};
+use crate::archive::{Archive, ArchiveDir, CaptureReport, FORMAT, RequestRef};
 use crate::browser::{BrowserOptions, Recording, Session};
 use crate::filter::UrlFilter;
 use crate::graph::{Action, Graph, StateId};
@@ -32,9 +32,7 @@ pub struct Summary {
     pub states: usize,
     pub edges: usize,
     pub exchanges: usize,
-    pub skipped_dangerous: usize,
-    pub unreachable: usize,
-    pub hit_state_limit: bool,
+    pub report: CaptureReport,
 }
 
 pub async fn run(
@@ -65,9 +63,7 @@ pub async fn run(
         nav_cache: HashMap::new(),
         clicked_links: HashSet::new(),
         at: None,
-        skipped_dangerous: 0,
-        unreachable: 0,
-        hit_state_limit: false,
+        report: CaptureReport::default(),
     };
     let explored = tokio::select! {
         r = explorer.explore(root) => r,
@@ -77,19 +73,21 @@ pub async fn run(
         }
     };
     let graph = std::mem::take(&mut explorer.graph);
-    let (skipped_dangerous, unreachable, hit_state_limit) = (
-        explorer.skipped_dangerous,
-        explorer.unreachable,
-        explorer.hit_state_limit,
-    );
+    let mut report = std::mem::take(&mut explorer.report);
     // Let the last responses land before saving.
-    session.settle(limits.settle.quiet, limits.settle.max).await;
+    report
+        .slow
+        .extend(session.settle(limits.settle.quiet, limits.settle.max).await);
+    report.failed.extend(session.take_failed());
+    report.slow = dedup(report.slow);
+    report.failed = dedup(report.failed);
+    report.excluded = dedup(report.excluded);
     let archive = Archive {
         format: FORMAT,
         root_url: root.to_string(),
         clock_ms: Some(clock_ms),
         exchanges: recording.snapshot(),
-        report: None,
+        report: Some(report.clone()),
     };
     dir.save(&archive, &graph)?;
     session.close().await?;
@@ -98,9 +96,7 @@ pub async fn run(
         states: graph.states.len(),
         edges: graph.edges.len(),
         exchanges: archive.exchanges.len(),
-        skipped_dangerous,
-        unreachable,
-        hit_state_limit,
+        report,
     })
 }
 
@@ -120,14 +116,13 @@ struct Explorer<'a> {
     paths: Vec<Vec<Action>>,
     depth: Vec<usize>,
     /// Navigate targets already visited: URL -> state it produced.
-    nav_cache: HashMap<String, StateId>,
+    /// and the requests that first load triggered.
+    nav_cache: HashMap<String, (StateId, Vec<RequestRef>)>,
     /// Link targets already followed by clicking.
     clicked_links: HashSet<String>,
     /// State the tab is in right now, if known.
     at: Option<StateId>,
-    skipped_dangerous: usize,
-    unreachable: usize,
-    hit_state_limit: bool,
+    report: CaptureReport,
 }
 
 impl Explorer<'_> {
@@ -136,8 +131,9 @@ impl Explorer<'_> {
             url: root.to_string(),
         };
         let first = self
-            .step(&start)
+            .step(None, &start)
             .await?
+            .map(|(id, _)| id)
             .context("root page is outside the capture scope")?;
         self.paths.push(vec![start]);
         self.depth.push(0);
@@ -151,7 +147,7 @@ impl Explorer<'_> {
                     queue.push_back(to);
                     self.save_progress()?;
                 }
-                if self.hit_state_limit {
+                if self.report.hit_state_limit {
                     return Ok(());
                 }
                 tokio::time::sleep(self.limits.delay).await;
@@ -192,7 +188,7 @@ impl Explorer<'_> {
         let mut navs = Vec::new();
         for c in probe::candidates(self.session).await? {
             if !self.limits.click_everything && self.danger.is_match(&c.label) {
-                self.skipped_dangerous += 1;
+                self.report.skipped_dangerous += 1;
                 continue;
             }
             if !c.is_link() {
@@ -203,6 +199,7 @@ impl Explorer<'_> {
                 continue;
             }
             if !Url::parse(&c.url).is_ok_and(|u| self.filter.allows(&u)) {
+                self.report.excluded.push(c.url.clone());
                 continue;
             }
             // Click each link target once, as a user would: single-page apps
@@ -231,7 +228,8 @@ impl Explorer<'_> {
         action: &Action,
     ) -> Result<Option<(StateId, bool)>> {
         if let Action::Navigate { url } = action {
-            if let Some(&to) = self.nav_cache.get(url) {
+            if let Some((to, requests)) = self.nav_cache.get(url).cloned() {
+                self.graph.record_calls(Some(from), action, to, requests);
                 self.graph.add_edge(from, action.clone(), to);
                 return Ok(Some((to, false)));
             }
@@ -239,7 +237,7 @@ impl Explorer<'_> {
             return Ok(None);
         }
         let before = self.graph.states.len();
-        let Some(to) = self.step(action).await? else {
+        let Some((to, requests)) = self.step(Some(from), action).await? else {
             return Ok(None);
         };
         let new = self.graph.states.len() > before;
@@ -253,20 +251,27 @@ impl Explorer<'_> {
             self.depth.push(self.depth[from] + 1);
         }
         if let Action::Navigate { url } = action {
-            self.nav_cache.insert(url.clone(), to);
+            self.nav_cache.insert(url.clone(), (to, requests));
         }
         self.graph.add_edge(from, action.clone(), to);
         Ok(Some((to, new)))
     }
 
-    /// Performs one action and interns the resulting state.
-    async fn step(&mut self, action: &Action) -> Result<Option<StateId>> {
+    /// Performs one action and interns the resulting state. Also returns the
+    /// requests the action triggered, which are recorded as its calls.
+    async fn step(
+        &mut self,
+        from: Option<StateId>,
+        action: &Action,
+    ) -> Result<Option<(StateId, Vec<RequestRef>)>> {
         self.at = None;
+        self.recording.take_log(); // traffic of earlier actions is not this action's
         if let Err(e) = self.perform(action).await {
             eprintln!("skip {action:?}: {e:#}");
             return Ok(None);
         }
         let obs = probe::observe(self.session).await?;
+        let requests = self.recording.take_log();
         let landed = Url::parse(&obs.url).ok();
         if let Some(url) = &landed
             && self.graph.states.is_empty()
@@ -283,15 +288,16 @@ impl Explorer<'_> {
         if self.graph.states.len() >= self.limits.max_states
             && self.graph.find(&obs.url, &obs.fingerprint).is_none()
         {
-            self.hit_state_limit = true;
+            self.report.hit_state_limit = true;
             return Ok(None);
         }
         let (id, new) = self.graph.intern(&obs.url, &obs.title, &obs.fingerprint);
         if new {
             eprintln!("state {id}: {} — {}", obs.url, obs.title);
         }
+        self.graph.record_calls(from, action, id, requests.clone());
         self.at = Some(id);
-        Ok(Some(id))
+        Ok(Some((id, requests)))
     }
 
     /// Replays the path to `state` from a fresh load. False when the page no
@@ -303,19 +309,27 @@ impl Explorer<'_> {
         self.at = None;
         for action in self.paths[state].clone() {
             if self.perform(&action).await.is_err() {
-                self.unreachable += 1;
+                self.report.unreachable += 1;
                 return Ok(false);
             }
         }
         let obs = probe::observe(self.session).await?;
         let target = &self.graph.states[state];
         if obs.fingerprint != target.fingerprint {
-            self.unreachable += 1;
+            self.report.unreachable += 1;
             return Ok(false);
         }
+        self.recording.take_log(); // replayed traffic belongs to no action
         self.at = Some(state);
         Ok(true)
     }
+}
+
+fn dedup(urls: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    urls.into_iter()
+        .filter(|u| seen.insert(u.clone()))
+        .collect()
 }
 
 fn now_ms() -> i64 {

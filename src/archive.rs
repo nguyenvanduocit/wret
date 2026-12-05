@@ -68,7 +68,6 @@ pub struct RequestRef {
 }
 
 impl RequestRef {
-    #[expect(dead_code, reason = "first caller arrives with the capture calls task")]
     pub fn of(exchange: &Exchange) -> RequestRef {
         RequestRef {
             method: exchange.method.clone(),

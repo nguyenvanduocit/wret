@@ -47,6 +47,19 @@ if missing:
 print("all expected resources recorded")
 EOF
 
+echo "== calls recorded"
+python3 - "$work/archive/graph.json" <<'EOF'
+import json, sys
+calls = json.load(open(sys.argv[1]))["calls"]
+def has(path, pred):
+    return any(pred(c) and any(r["url"].endswith(path) for r in c["requests"]) for c in calls)
+if not has("/app.js", lambda c: c["from"] is None):
+    sys.exit("no root call (from: null) requested /app.js")
+if not has("/more.json", lambda c: True):
+    sys.exit("no call requested /more.json")
+print("calls carry the requests each action triggered")
+EOF
+
 stop_servers
 curl -sf "http://127.0.0.1:$port/" >/dev/null && fail "fixture server still up"
 
