@@ -13,6 +13,7 @@ mod capture;
 mod export;
 mod filter;
 mod graph;
+mod inspect;
 mod openapi;
 mod probe;
 mod serve;
@@ -61,6 +62,11 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         openapi: Option<PathBuf>,
     },
+    /// Answer a quick question about an archive without a full export
+    Inspect {
+        #[command(subcommand)]
+        what: InspectCmd,
+    },
     /// Serve the offline replica as an HTTP(S) proxy, usable from any browser
     Serve {
         archive: PathBuf,
@@ -79,6 +85,23 @@ enum Command {
         /// Cut example request/response bodies longer than this many bytes
         #[arg(long, default_value_t = 65536)]
         max_example_bytes: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum InspectCmd {
+    /// List the recorded UI states
+    Screens { archive: PathBuf },
+    /// List the API operations (templated paths, statuses, call counts)
+    Apis { archive: PathBuf },
+    /// List what the replica cannot reproduce, with the fix for each
+    Gaps { archive: PathBuf },
+    /// Print a recorded response body (text, cut to --max-bytes; binary shows its export path)
+    Body {
+        archive: PathBuf,
+        url: String,
+        #[arg(long, default_value_t = 32768)]
+        max_bytes: usize,
     },
 }
 
@@ -221,6 +244,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Browse { archive, browser } => browse(&archive, &browser.options()?).await,
         Command::Verify(args) => verify(args).await,
         Command::Apis { archive, openapi } => apis(&archive, openapi.as_deref()),
+        Command::Inspect { what } => inspect_cmd(what),
         Command::Serve {
             archive,
             port,
@@ -247,6 +271,51 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn inspect_cmd(what: InspectCmd) -> Result<ExitCode> {
+    match what {
+        InspectCmd::Screens { archive } => {
+            for s in inspect::screens(&ArchiveDir::open(&archive)?)? {
+                println!("{:<4} {}  {}", s.id, s.url, s.title);
+            }
+        }
+        InspectCmd::Apis { archive } => {
+            for a in inspect::apis(&ArchiveDir::open(&archive)?)? {
+                let statuses: Vec<String> = a.statuses.iter().map(i64::to_string).collect();
+                println!(
+                    "{:<7} {}  [{}] x{}",
+                    a.method,
+                    a.path,
+                    statuses.join(","),
+                    a.calls
+                );
+            }
+        }
+        InspectCmd::Gaps { archive } => {
+            for g in inspect::gaps(&ArchiveDir::open(&archive)?)? {
+                println!("{:<14} {}  -> {}", g.kind, g.detail, g.fix);
+            }
+        }
+        InspectCmd::Body {
+            archive,
+            url,
+            max_bytes,
+        } => {
+            let b = inspect::read_body(&ArchiveDir::open(&archive)?, &url, max_bytes)?;
+            match (&b.text, &b.binary_path) {
+                (Some(text), _) => {
+                    print!("{text}");
+                    if b.truncated {
+                        eprintln!("\n[truncated to {max_bytes} bytes]");
+                    }
+                }
+                (None, Some(path)) => println!("binary body; after `wret export` see {path}"),
+                (None, None) => println!("binary body"),
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn capture(args: CaptureArgs) -> Result<ExitCode> {
