@@ -203,7 +203,7 @@ impl Wret {
     }
 
     #[tool(
-        description = "List the API operations of an archive (templated paths, statuses, call counts)."
+        description = "List the API operations of an archive (templated paths, statuses, times requested)."
     )]
     async fn inspect_apis(&self, Parameters(p): Parameters<ArchiveParams>) -> CallToolResult {
         reply(ArchiveDir::open(&p.archive).and_then(|dir| inspect::apis(&dir)))

@@ -103,7 +103,7 @@ enum Command {
 enum InspectCmd {
     /// List the recorded UI states
     Screens { archive: PathBuf },
-    /// List the API operations (templated paths, statuses, call counts)
+    /// List the API operations (templated paths, statuses, times requested)
     Apis { archive: PathBuf },
     /// List what the replica cannot reproduce, with the fix for each
     Gaps { archive: PathBuf },

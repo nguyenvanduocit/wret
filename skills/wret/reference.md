@@ -122,6 +122,8 @@ their request body differed (timestamps, nonces).
 
 `apis[].path` is templated (`/api/items/{id}`) as in `openapi.json`.
 `apis[].screens` are the screens shown after the actions that made the call.
+`apis[].calls` is how many times the endpoint was requested across all recorded
+actions (an archive from an older wret: the number of recorded exchanges).
 
 `wret inspect screens|apis|gaps ARCHIVE --json` (MCP `inspect_screens`,
 `inspect_apis`, `inspect_gaps`) print the `screens`, `apis` and `gaps` arrays alone.

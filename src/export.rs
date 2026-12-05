@@ -186,6 +186,8 @@ pub struct ApiEntry {
     /// Templated (`/api/items/{id}`), as in `api/openapi.json`.
     pub path: String,
     pub statuses: Vec<i64>,
+    /// Times the endpoint was requested across all recorded actions (`Graph.calls`);
+    /// for an archive without calls, the number of recorded exchanges.
     pub calls: usize,
     /// Screens shown after the actions that made this call.
     pub screens: Vec<StateId>,
@@ -228,6 +230,19 @@ fn is_api(resource_type: &str) -> bool {
 fn api_key(method: &str, url: &str) -> Option<(String, String)> {
     let url = Url::parse(url).ok()?;
     Some((method.to_ascii_uppercase(), template_path(url.path()).0))
+}
+
+/// How many times each API operation was requested across all recorded actions.
+fn api_requests(graph: &Graph) -> BTreeMap<(String, String), usize> {
+    let mut counts: BTreeMap<_, usize> = BTreeMap::new();
+    for calls in &graph.calls {
+        for r in calls.requests.iter().filter(|r| is_api(&r.resource_type)) {
+            if let Some(key) = api_key(&r.method, &r.url) {
+                *counts.entry(key).or_default() += 1;
+            }
+        }
+    }
+    counts
 }
 
 /// Which screens each API operation was called for: the `to` of every `Calls`.
@@ -276,6 +291,12 @@ pub fn index(archive: &Archive, graph: &Graph) -> Index {
         api.calls += 1;
         if !api.statuses.contains(&ex.status) {
             api.statuses.push(ex.status);
+        }
+    }
+    if !graph.calls.is_empty() {
+        let requested = api_requests(graph);
+        for (key, api) in &mut apis {
+            api.calls = requested.get(key).copied().unwrap_or(0);
         }
     }
     let mut apis: Vec<ApiEntry> = apis.into_values().collect();
@@ -1314,6 +1335,24 @@ mod tests {
             md.contains("How to read this folder") && md.contains("/more.json"),
             "{md}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn api_calls_count_requests_across_recorded_actions() -> anyhow::Result<()> {
+        let (archive, mut graph, _) = sample();
+        // A second action requests /more.json again; the archive keeps one exchange.
+        let again = RequestRef::of(&archive.exchanges[2]);
+        graph.record_calls(Some(1), &click("Again"), 1, vec![again.clone(), again]);
+        let idx = index(&archive, &graph);
+        anyhow::ensure!(
+            idx.apis.len() == 1 && idx.apis[0].calls == 3,
+            "{:?}",
+            idx.apis
+        );
+        graph.calls.clear();
+        let idx = index(&archive, &graph);
+        anyhow::ensure!(idx.apis[0].calls == 1, "old archive: {:?}", idx.apis);
         Ok(())
     }
 
