@@ -111,13 +111,14 @@ grep -qi '^content-security-policy' "$work/root.headers" && fail "serve kept the
 echo "serve: root HTML carries the determinism script and no CSP header"
 
 echo "== serve --json"
-"$wret" serve "$work/archive" --port "$((port + 2))" --json > "$work/serve.out" 2>/dev/null & serve_pid=$!
+"$wret" serve "$work/archive" --port "$((port + 2))" --json > "$work/serve.out" 2> "$work/serve.err" & serve_pid=$!
 pids+=($serve_pid)
 for _ in $(seq 50); do [ -s "$work/serve.out" ] && break; sleep 0.1; done
 [ -s "$work/serve.out" ] || fail "serve --json printed nothing"
-curl -s -o /dev/null -x "http://127.0.0.1:$((port + 2))" "http://127.0.0.1:$port/"
+curl -s --noproxy "" -o /dev/null -x "http://127.0.0.1:$((port + 2))" "http://127.0.0.1:$port/"
 sleep 0.3
 kill "$serve_pid" 2>/dev/null || true
+grep -q "GET http://127.0.0.1:$port/" "$work/serve.err" || fail "serve --json did not log the proxied request on stderr"
 python3 - "$work/serve.out" <<'EOF6'
 import json, sys
 lines = open(sys.argv[1]).read().splitlines()
