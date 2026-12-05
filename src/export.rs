@@ -473,7 +473,7 @@ fn gaps(archive: &Archive, graph: &Graph) -> Vec<Gap> {
                 "sourcemap_missing",
                 &r.sourcemaps_missing,
                 "source maps referenced but not found",
-                "--sourcemaps-all or none available",
+                "map not served (or needs login: --profile-dir)",
             ),
         ];
         for (kind, urls, what, fix) in lists {

@@ -82,7 +82,7 @@ flag the fix names:
 | `slow` | `--settle-max-ms` |
 | `failed` | `check --proxy / site availability` |
 | `excluded` | `--include / --no-default-excludes` |
-| `sourcemap_missing` | `--sourcemaps-all or none available` |
+| `sourcemap_missing` | `map not served (or needs login: --profile-dir)` |
 | `missing_section` | `recapture with this wret` |
 
 Judgement calls:
