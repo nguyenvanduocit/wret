@@ -60,6 +60,20 @@ if not has("/more.json", lambda c: True):
 print("calls carry the requests each action triggered")
 EOF
 
+echo "== state snapshots"
+python3 - "$work/archive" <<'EOF2'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+states = json.load(open(root / "graph.json"))["states"]
+for s in states:
+    for k in ("dom", "text", "screenshot"):
+        if not s.get(k):
+            sys.exit(f"state {s['id']} has no {k}")
+    if not (root / "bodies" / s["screenshot"]).read_bytes().startswith(b"\x89PNG"):
+        sys.exit(f"state {s['id']} screenshot is not a PNG")
+print(f"{len(states)} states carry dom, text and a PNG screenshot")
+EOF2
+
 stop_servers
 curl -sf "http://127.0.0.1:$port/" >/dev/null && fail "fixture server still up"
 

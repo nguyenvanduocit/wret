@@ -21,7 +21,7 @@ use chromiumoxide::cdp::browser_protocol::network::{
 };
 use chromiumoxide::cdp::browser_protocol::page::AddScriptToEvaluateOnNewDocumentParams;
 use chromiumoxide::cdp::browser_protocol::storage::ClearDataForOriginParams;
-use chromiumoxide::page::Page;
+use chromiumoxide::page::{Page, ScreenshotParams};
 use futures::StreamExt;
 use serde::de::DeserializeOwned;
 use tokio::task::JoinHandle;
@@ -408,6 +408,12 @@ impl Session {
     pub async fn eval<T: DeserializeOwned>(&self, js: &str) -> Result<T> {
         let result = self.page.evaluate(js).await?;
         result.into_value().context("decode evaluate result")
+    }
+
+    /// Full-page PNG of what the page shows now.
+    pub async fn screenshot(&self) -> Result<Vec<u8>> {
+        let params = ScreenshotParams::builder().full_page(true).build();
+        Ok(self.page.screenshot(params).await?)
     }
 
     pub async fn goto(&self, url: &str) -> Result<()> {

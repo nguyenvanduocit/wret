@@ -26,6 +26,8 @@ pub struct Limits {
     pub delay: Duration,
     pub settle: Settle,
     pub click_everything: bool,
+    /// Save a full-page PNG of every new state.
+    pub screenshots: bool,
 }
 
 pub struct Summary {
@@ -304,10 +306,34 @@ impl Explorer<'_> {
         let (id, new) = self.graph.intern(&obs.url, &obs.title, &obs.fingerprint);
         if new {
             eprintln!("state {id}: {} — {}", obs.url, obs.title);
+            self.save_snapshot(id, &obs).await?;
         }
         self.graph.record_calls(from, action, id, requests.clone());
         self.at = Some(id);
         Ok(Some((id, requests)))
+    }
+
+    /// Stores the DOM, visible text and (unless disabled) a screenshot of a new
+    /// state. A failed screenshot is reported and leaves the state without one.
+    async fn save_snapshot(&mut self, id: StateId, obs: &probe::Observation) -> Result<()> {
+        let dom = self.dir.put_body(obs.dom.as_bytes())?;
+        let text = self.dir.put_body(obs.text.as_bytes())?;
+        let screenshot = if self.limits.screenshots {
+            match self.session.screenshot().await {
+                Ok(png) => Some(self.dir.put_body(&png)?),
+                Err(e) => {
+                    eprintln!("state {id}: screenshot failed: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let state = &mut self.graph.states[id];
+        state.dom = Some(dom);
+        state.text = Some(text);
+        state.screenshot = screenshot;
+        Ok(())
     }
 
     /// Replays the path to `state` from a fresh load. False when the page no

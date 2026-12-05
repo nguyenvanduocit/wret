@@ -23,7 +23,9 @@ pub struct Observation {
     pub title: String,
     #[serde(skip)]
     pub fingerprint: String,
-    text: String,
+    pub text: String,
+    /// `document.documentElement.outerHTML`.
+    pub dom: String,
 }
 
 /// A candidate action found on the page, before scope filtering.
@@ -56,7 +58,8 @@ impl Candidate {
 const OBSERVE_JS: &str = r#"({
   url: location.href,
   title: document.title,
-  text: document.body ? document.body.innerText : ""
+  text: document.body ? document.body.innerText : "",
+  dom: document.documentElement.outerHTML
 })"#;
 
 /// Visible interactive elements with a CSS path to click them by. Links that

@@ -102,6 +102,9 @@ struct CaptureArgs {
     /// Also click elements labelled delete/logout/pay/submit/... (off by default: they change server data)
     #[arg(long)]
     click_everything: bool,
+    /// Do not save a screenshot of each state
+    #[arg(long)]
+    no_screenshots: bool,
     #[command(flatten)]
     settle: SettleArgs,
     #[command(flatten)]
@@ -232,6 +235,7 @@ async fn capture(args: CaptureArgs) -> Result<ExitCode> {
         delay: Duration::from_millis(args.delay),
         settle: args.settle.settle(),
         click_everything: args.click_everything,
+        screenshots: !args.no_screenshots,
     };
     let s = capture::run(
         &args.url,
