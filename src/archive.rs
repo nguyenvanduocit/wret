@@ -394,6 +394,10 @@ impl ArchiveDir {
         })
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn open(root: &Path) -> Result<Self> {
         let dir = Self {
             root: root.to_path_buf(),

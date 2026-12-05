@@ -178,8 +178,21 @@ pub struct AssetEntry {
     pub url: String,
     pub file: String,
     pub resource_type: String,
-    /// Other recorded bodies for this URL (not written; the first one is the asset).
-    pub alternates: usize,
+    pub status: i64,
+    /// Body hash of the written file (in the archive's `bodies/`).
+    pub body: String,
+    /// Every other body recorded for this URL (not written).
+    pub alternates: Vec<Alternate>,
+}
+
+/// Another recorded body of an asset's URL.
+#[derive(Debug, Serialize)]
+pub struct Alternate {
+    pub method: String,
+    pub status: i64,
+    pub resource_type: String,
+    pub variant: Option<String>,
+    pub body: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -260,29 +273,52 @@ pub fn index(archive: &Archive, graph: &Graph) -> Index {
     }
 }
 
-/// The first body recorded for each URL, at a unique path, sorted by URL.
+/// One file per recorded URL, at a unique path, sorted by URL. The asset is
+/// the first whole success (2xx but not 206) in archive order, else the first
+/// body; every other body of that URL is an alternate.
 fn assets(exchanges: &[Exchange]) -> Vec<AssetEntry> {
-    let mut by_url: BTreeMap<&str, (&Exchange, usize)> = BTreeMap::new();
+    let mut recorded: BTreeMap<&str, Vec<&Exchange>> = BTreeMap::new();
     for ex in exchanges.iter().filter(|e| e.body.is_some()) {
-        by_url
-            .entry(&ex.url)
-            .and_modify(|(_, others)| *others += 1)
-            .or_insert((ex, 0));
+        recorded.entry(&ex.url).or_default().push(ex);
     }
+    let whole = |ex: &&Exchange| (200..300).contains(&ex.status) && ex.status != 206;
+    let by_url: BTreeMap<&str, (&Exchange, Vec<Alternate>)> = recorded
+        .into_iter()
+        .filter_map(|(url, all)| {
+            let chosen = all.iter().position(whole).unwrap_or(0);
+            let ex = *all.get(chosen)?;
+            let alternates = all
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != chosen)
+                .map(|(_, a)| Alternate {
+                    method: a.method.clone(),
+                    status: a.status,
+                    resource_type: a.resource_type.clone(),
+                    variant: a.variant.clone(),
+                    body: a.body.clone(),
+                })
+                .collect();
+            Some((url, (ex, alternates)))
+        })
+        .collect();
     let (urls, mut paths): (Vec<String>, Vec<PathBuf>) = by_url
         .keys()
         .filter_map(|url| Some((url.to_string(), asset_path(url)?)))
         .unzip();
     dedupe_case(&mut paths, &urls);
     separate_dirs(&mut paths, &urls);
+    let mut by_url = by_url;
     urls.into_iter()
         .zip(paths)
         .filter_map(|(url, path)| {
-            let (ex, alternates) = by_url.get(url.as_str())?;
+            let (ex, alternates) = by_url.remove(url.as_str())?;
             Some(AssetEntry {
                 resource_type: ex.resource_type.clone(),
+                status: ex.status,
+                body: ex.body.clone()?,
                 file: path.to_string_lossy().into_owned(),
-                alternates: *alternates,
+                alternates,
                 url,
             })
         })
@@ -390,12 +426,12 @@ pub fn index_md(index: &Index) -> String {
     );
     md.push_str(
         "## How to read this folder\n\n\
-         - `INDEX.md`: this file. `index.json`: the same content, machine-readable (plus every asset and its alternates).\n\
+         - `INDEX.md`: this file. `index.json`: the same content, machine-readable (plus every asset, its status and the other bodies recorded for its URL).\n\
          - `screens/<id>-<slug>/`: one folder per UI state: `screen.png` (screenshot), `dom.html` (DOM after JS), `text.md` (visible text), `screen.json` (how to reach it, its actions and the requests each made).\n\
          - `api/openapi.json`: OpenAPI 3.1 of the recorded XHR/fetch traffic; `x-wret-screens` names the screens that call each operation.\n\
          - `api/flows.md`: per user action, the requests it made. `api/auth.md`: auth headers and cookies, values exactly as recorded.\n\
          - `api/examples/<operationId>/`: one recorded `request.json` and `response.json` per operation.\n\
-         - `assets/<host>/<path>`: the first recorded body of every URL; a query string becomes `~<8 hex>` before the extension, a directory URL `index.html`.\n\n",
+         - `assets/<host>/<path>`: per URL the first whole success body recorded (else the first body); a query string becomes `~<8 hex>` before the extension, a directory URL `index.html`.\n\n",
     );
     md.push_str(
         "## Screens\n\n| id | folder | title | url | screenshot |\n|---|---|---|---|---|\n",
@@ -692,15 +728,59 @@ fn check_out(out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes the export folder (see the module doc and `INDEX.md`), replacing a previous export.
+/// `path` with symlinks resolved, also when its last components do not exist yet.
+fn real_path(path: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    for existing in path.ancestors() {
+        if let Ok(real) = existing.canonicalize() {
+            let rest = path.strip_prefix(existing)?;
+            return Ok(real.join(rest));
+        }
+    }
+    Ok(path)
+}
+
+/// Fails when emptying `out` would touch the archive (or the export would land in it).
+fn check_apart(archive: &Path, out: &Path) -> Result<()> {
+    let (archive, out) = (real_path(archive)?, real_path(out)?);
+    anyhow::ensure!(
+        !archive.starts_with(&out) && !out.starts_with(&archive),
+        "refusing to export: {} and the archive {} contain one another",
+        out.display(),
+        archive.display()
+    );
+    Ok(())
+}
+
+/// Creates `out` or removes everything in it, without following symlinks:
+/// a symlinked `out` stays a link, and a link inside it is removed, not its target.
+fn empty_out(out: &Path) -> Result<()> {
+    std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
+    for entry in std::fs::read_dir(out).with_context(|| format!("read {}", out.display()))? {
+        let path = entry?.path();
+        let removed = if std::fs::symlink_metadata(&path)?.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        removed.with_context(|| format!("remove {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Writes the export folder (see the module doc and `INDEX.md`), replacing a
+/// previous export. `.wret-export` is written first (the folder is wret's from
+/// then on, so a failed export can be re-run); `index.json` last (complete).
 pub fn write(dir: &ArchiveDir, out: &Path, opts: &ExportOptions) -> Result<Index> {
     check_out(out)?;
+    check_apart(dir.root(), out)?;
     let (archive, graph) = dir.load()?;
     let index = index(&archive, &graph);
-    if out.exists() {
-        std::fs::remove_dir_all(out).with_context(|| format!("remove {}", out.display()))?;
-    }
-    std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
+    empty_out(out)?;
+    put(
+        &out.join(MARKER),
+        b"written by wret export; this folder is replaced on the next export\n",
+    )?;
 
     for (state, entry) in graph.states.iter().zip(&index.screens) {
         let screen = out.join("screens").join(&entry.dir);
@@ -748,24 +828,12 @@ pub fn write(dir: &ArchiveDir, out: &Path, opts: &ExportOptions) -> Result<Index
     put(&api.join("flows.md"), flows_md(&graph).as_bytes())?;
     put(&api.join("auth.md"), auth_md(&archive.exchanges).as_bytes())?;
 
-    let first_body: HashMap<&str, &str> = archive
-        .exchanges
-        .iter()
-        .rev()
-        .filter_map(|e| Some((e.url.as_str(), e.body.as_deref()?)))
-        .collect();
     for asset in &index.assets {
-        if let Some(hash) = first_body.get(asset.url.as_str()) {
-            put(&out.join(&asset.file), &dir.body(hash)?)?;
-        }
+        put(&out.join(&asset.file), &dir.body(&asset.body)?)?;
     }
 
     put(&out.join("INDEX.md"), index_md(&index).as_bytes())?;
     put_json(&out.join("index.json"), &index)?;
-    put(
-        &out.join(MARKER),
-        b"written by wret export; this folder is replaced on the next export\n",
-    )?;
     Ok(index)
 }
 
@@ -1193,6 +1261,89 @@ mod tests {
         assert!(out.join("INDEX.md").is_file() && out.join(".wret-export").is_file());
         assert!(out.join("screens/0-home/screen.png").is_file());
         assert!(out.join("api/examples/getMoreJson/response.json").is_file());
+        std::fs::remove_dir_all(&tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn export_refuses_out_holding_the_archive() -> anyhow::Result<()> {
+        let tmp = temp("holding")?;
+        let (archive, graph, files) = sample();
+        let out = tmp.join("out");
+        let dir = write_archive(&out.join("archive"), &archive, &graph, &files)?;
+        std::fs::write(out.join(MARKER), "")?;
+        assert!(write(&dir, &out, &OPTS).is_err());
+        assert!(write(&dir, &out.join("archive/inner"), &OPTS).is_err());
+        assert!(out.join("archive/archive.json").is_file());
+        assert!(dir.load().is_ok());
+        std::fs::remove_dir_all(&tmp)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_into_symlinked_out_keeps_the_link() -> anyhow::Result<()> {
+        let tmp = temp("symlink")?;
+        let (archive, graph, files) = sample();
+        let dir = write_archive(&tmp.join("archive"), &archive, &graph, &files)?;
+        let target = tmp.join("target");
+        std::fs::create_dir_all(&target)?;
+        let foreign = tmp.join("foreign");
+        std::fs::create_dir_all(&foreign)?;
+        std::fs::write(foreign.join("keep.txt"), "mine")?;
+        let link = tmp.join("link");
+        std::os::unix::fs::symlink(&target, &link)?;
+        write(&dir, &link, &OPTS)?;
+        std::os::unix::fs::symlink(&foreign, link.join("foreign-link"))?;
+        write(&dir, &link, &OPTS)?;
+        assert!(std::fs::symlink_metadata(&link)?.file_type().is_symlink());
+        assert!(target.join("INDEX.md").is_file());
+        assert!(foreign.join("keep.txt").is_file());
+        assert!(!target.join("foreign-link").exists());
+        std::fs::remove_dir_all(&tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_export_stays_marked() -> anyhow::Result<()> {
+        let tmp = temp("failed")?;
+        let (archive, graph, files) = sample();
+        let dir = write_archive(&tmp.join("archive"), &archive, &graph, &files)?;
+        std::fs::remove_file(tmp.join("archive/bodies/dom0"))?;
+        let out = tmp.join("out");
+        assert!(write(&dir, &out, &OPTS).is_err());
+        assert!(out.join(MARKER).is_file());
+        assert!(!out.join("index.json").exists());
+        std::fs::write(tmp.join("archive/bodies/dom0"), "dom0")?;
+        write(&dir, &out, &OPTS)?;
+        assert!(out.join("index.json").is_file());
+        std::fs::remove_dir_all(&tmp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn asset_prefers_whole_success_body() -> anyhow::Result<()> {
+        let mut part = ex("GET", "https://a.com/v.mp4", "Media", "part");
+        part.status = 206;
+        let whole = ex("GET", "https://a.com/v.mp4", "Media", "whole");
+        let assets = assets(&[part.clone(), whole.clone()]);
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].status, 200);
+        assert_eq!(Some(&assets[0].body), whole.body.as_ref());
+        assert_eq!(assets[0].alternates.len(), 1);
+        assert_eq!(assets[0].alternates[0].status, 206);
+        assert_eq!(assets[0].alternates[0].body, part.body);
+
+        let tmp = temp("prefer")?;
+        let (mut archive, graph, mut files) = sample();
+        archive.exchanges.extend([part, whole]);
+        files.extend([
+            ("".into(), b"part".to_vec()),
+            ("".into(), b"whole".to_vec()),
+        ]);
+        let dir = write_archive(&tmp.join("archive"), &archive, &graph, &files)?;
+        write(&dir, &tmp.join("out"), &OPTS)?;
+        assert_eq!(std::fs::read(tmp.join("out/assets/a.com/v.mp4"))?, b"whole");
         std::fs::remove_dir_all(&tmp)?;
         Ok(())
     }
