@@ -139,9 +139,20 @@ fn after_encoding_meta(html: &[u8], head_end: usize) -> usize {
             }
             continue;
         }
-        // Only a tag starting here can be the meta: searching all of `rest` at every
-        // `<` would make the scan quadratic.
-        match open_tag(rest, b"meta").filter(|_| starts(b"<meta")) {
+        // Any element other than meta/title/base ends the part where an encoding
+        // declaration may sit (a page without <head> goes on into its body).
+        let element = rest.get(1).is_some_and(u8::is_ascii_alphabetic);
+        if element && !(starts(b"<meta") || starts(b"<title") || starts(b"<base")) {
+            break;
+        }
+        // Only a tag starting here can be the meta; open_tag on all of `rest` at
+        // every `<` would make the scan quadratic.
+        let meta = if starts(b"<meta") {
+            open_tag(rest, b"meta")
+        } else {
+            None
+        };
+        match meta {
             Some((0, end)) => {
                 if declares_encoding(&rest[..end]) {
                     at = start + end;
@@ -346,5 +357,18 @@ mod tests {
             out,
             br#"<meta charset="utf-8"><meta name="viewport" content="w"><p>x</p>"#
         );
+    }
+
+    #[test]
+    fn large_body_without_head_or_meta_is_scanned_in_linear_time() {
+        let mut html = b"<!doctype html><title>t</title>".to_vec();
+        for _ in 0..125_000 {
+            html.extend_from_slice(b"<p>x</p>");
+        }
+        html.extend_from_slice(b"<script>1</script>");
+        let started = std::time::Instant::now();
+        let out = inject_script(&html, "S");
+        assert!(out.starts_with(b"<!doctype html><script>S</script><title>"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 }
