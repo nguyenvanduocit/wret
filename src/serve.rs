@@ -552,6 +552,7 @@ mod tests {
             resource_type: "Document".into(),
             variant: None,
             request_body: None,
+            request_headers: vec![],
             status,
             headers: headers
                 .iter()

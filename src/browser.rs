@@ -51,24 +51,27 @@ pub struct BrowserOptions {
 /// - `Math.random`, `crypto.getRandomValues`, `crypto.randomUUID` draw from a
 ///   PRNG with a fixed seed (ids such as `/builder/<random>`);
 /// - `Date` starts at `clock_ms` and runs from there (`?2026-11-5-7-24` cache
-///   busters).
-fn page_determinism_js(clock_ms: i64) -> String {
-    format!("(() => {{ const CLOCK_MS = {clock_ms}; {PAGE_DETERMINISM_JS} }})()")
+///   busters); with `None` the real `Date` stays untouched.
+fn page_determinism_js(clock_ms: Option<i64>) -> String {
+    let clock = clock_ms.map_or("null".to_string(), |ms| ms.to_string());
+    format!("(() => {{ const CLOCK_MS = {clock}; {PAGE_DETERMINISM_JS} }})()")
 }
 
 const PAGE_DETERMINISM_JS: &str = r#"
-  const RealDate = Date;
-  const started = performance.now();
-  const now = () => CLOCK_MS + Math.floor(performance.now() - started);
-  class PinnedDate extends RealDate {
-    constructor(...args) {
-      if (args.length === 0) super(now()); else super(...args);
+  if (CLOCK_MS !== null) {
+    const RealDate = Date;
+    const started = performance.now();
+    const now = () => CLOCK_MS + Math.floor(performance.now() - started);
+    class PinnedDate extends RealDate {
+      constructor(...args) {
+        if (args.length === 0) super(now()); else super(...args);
+      }
+      static now() { return now(); }
     }
-    static now() { return now(); }
+    globalThis.Date = new Proxy(PinnedDate, {
+      apply: () => new RealDate(now()).toString(),
+    });
   }
-  globalThis.Date = new Proxy(PinnedDate, {
-    apply: () => new RealDate(now()).toString(),
-  });
 
   let seed = 0x2545f491;
   const next = () => {
@@ -124,7 +127,7 @@ struct Inflight {
 impl Session {
     /// Launches the browser. Every document it loads sees a clock starting at
     /// `clock_ms` and a fixed random seed (see [`page_determinism_js`]).
-    pub async fn launch(opts: &BrowserOptions, clock_ms: i64) -> Result<Self> {
+    pub async fn launch(opts: &BrowserOptions, clock_ms: Option<i64>) -> Result<Self> {
         let executable = match &opts.executable {
             Some(p) => p.clone(),
             None => find_cloakbrowser()?,
@@ -541,6 +544,7 @@ async fn record_one(
         resource_type: format!("{:?}", event.resource_type),
         variant: request_variant(&request_headers(req)),
         request_body,
+        request_headers: vec![],
         status,
         headers: event
             .response_headers

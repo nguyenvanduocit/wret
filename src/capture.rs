@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use url::Url;
 
-use crate::archive::{Archive, ArchiveDir};
+use crate::archive::{Archive, ArchiveDir, FORMAT};
 use crate::browser::{BrowserOptions, Recording, Session};
 use crate::filter::UrlFilter;
 use crate::graph::{Action, Graph, StateId};
@@ -46,7 +46,7 @@ pub async fn run(
 ) -> Result<Summary> {
     let dir = ArchiveDir::create(out)?;
     let clock_ms = now_ms();
-    let mut session = Session::launch(browser, clock_ms).await?;
+    let mut session = Session::launch(browser, Some(clock_ms)).await?;
     let recording = session.record(dir.clone()).await?;
     let mut explorer = Explorer {
         session: &session,
@@ -85,9 +85,11 @@ pub async fn run(
     // Let the last responses land before saving.
     session.settle(limits.settle.quiet, limits.settle.max).await;
     let archive = Archive {
+        format: FORMAT,
         root_url: root.to_string(),
-        clock_ms,
+        clock_ms: Some(clock_ms),
         exchanges: recording.snapshot(),
+        report: None,
     };
     dir.save(&archive, &graph)?;
     session.close().await?;
@@ -161,9 +163,11 @@ impl Explorer<'_> {
     /// Writes the archive as it stands, so an interrupted capture keeps its work.
     fn save_progress(&self) -> Result<()> {
         let archive = Archive {
+            format: FORMAT,
             root_url: self.root_url.clone(),
-            clock_ms: self.clock_ms,
+            clock_ms: Some(self.clock_ms),
             exchanges: self.recording.snapshot(),
+            report: None,
         };
         self.dir.save(&archive, &self.graph)
     }

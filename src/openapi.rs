@@ -511,6 +511,7 @@ mod tests {
             resource_type: "Fetch".into(),
             variant: None,
             request_body: None,
+            request_headers: vec![],
             status,
             headers: vec![(
                 "Content-Type".into(),
