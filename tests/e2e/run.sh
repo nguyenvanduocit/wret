@@ -99,6 +99,40 @@ grep -q "source map recorded (loadNetworkResource, 200): http://localhost:$((por
   || fail "csp.js.map was not recorded through loadNetworkResource"
 echo "original sources unpacked from app.js.map (in-page) and csp.js.map (CSP-blocked, loadNetworkResource); the map is not an API"
 
+echo "== mcp"
+rpc() { printf '{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"%s","arguments":%s}}\n' "$1" "$2" "$3"; }
+{
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"0"}}}'
+  printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  rpc 2 inspect_screens "{\"archive\":\"$work/archive\"}"
+  rpc 3 serve_stop '{}'
+  rpc 4 inspect_screens "{\"archive\":\"$work/nonexistent\"}"
+} | "$wret" mcp > "$work/mcp.out" 2> "$work/mcp.err" || { cat "$work/mcp.err" >&2; fail "wret mcp failed"; }
+"$wret" inspect screens "$work/archive" --json > "$work/screens.json"
+python3 - "$work/mcp.out" "$work/screens.json" <<'EOF7'
+import json, sys
+replies = {}
+for line in open(sys.argv[1]).read().splitlines():
+    msg = json.loads(line)  # stdout carries nothing but JSON-RPC
+    if "id" in msg:
+        replies[msg["id"]] = msg
+if set(replies) != {1, 2, 3, 4}:
+    sys.exit(f"mcp replied to {sorted(replies)}, want 1-4: {replies}")
+if replies[1]["result"]["serverInfo"]["name"] != "wret":
+    sys.exit(f"initialize: {replies[1]}")
+screens = replies[2]["result"]
+if screens.get("isError") or json.loads(screens["content"][0]["text"]) != json.load(open(sys.argv[2])):
+    sys.exit(f"inspect_screens differs from `inspect screens --json`: {screens}")
+def error_text(r):
+    res = r["result"]
+    return res["content"][0]["text"] if res.get("isError") else None
+if not (error_text(replies[3]) or "").startswith("Error: no proxy is running"):
+    sys.exit(f"serve_stop with no proxy should be a tool error: {replies[3]}")
+if not (error_text(replies[4]) or "").startswith("Archive: "):
+    sys.exit(f"inspect_screens on a missing archive should be an Archive tool error: {replies[4]}")
+print(f"mcp: inspect_screens returns the {len(json.load(open(sys.argv[2])))} screens of `inspect screens --json`; errors name their class")
+EOF7
+
 echo "== serve injects the determinism script"
 "$wret" serve "$work/archive" --port "$((port + 2))" --json > "$work/serve-inject.out" 2>/dev/null & inject_pid=$!
 pids+=($inject_pid)

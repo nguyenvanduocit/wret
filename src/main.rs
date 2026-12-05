@@ -6,6 +6,7 @@
 //! apis    → list the API endpoints the site called, optionally as an OpenAPI 3.1 spec
 //! serve   → the offline replica as an HTTP(S) proxy for any browser
 //! export  → a folder of screens, APIs and assets an AI agent reads to rebuild the site
+//! mcp     → the commands above as MCP tools over stdio, for agents without a shell
 
 mod archive;
 mod browser;
@@ -16,6 +17,7 @@ mod failure;
 mod filter;
 mod graph;
 mod inspect;
+mod mcp;
 mod openapi;
 mod probe;
 mod serve;
@@ -78,10 +80,10 @@ enum Command {
     Serve {
         archive: PathBuf,
         /// Port to listen on
-        #[arg(long, default_value_t = 8899)]
+        #[arg(long, default_value_t = serve::DEFAULT_PORT)]
         port: u16,
         /// Address to listen on
-        #[arg(long, default_value = "127.0.0.1")]
+        #[arg(long, default_value_t = serve::DEFAULT_BIND)]
         bind: IpAddr,
     },
     /// Write a folder of screens, APIs and assets for an AI agent (replaces a previous export)
@@ -90,9 +92,11 @@ enum Command {
         /// Output directory: missing, empty, or a previous export
         out: PathBuf,
         /// Cut example request/response bodies longer than this many bytes
-        #[arg(long, default_value_t = 65536)]
+        #[arg(long, default_value_t = export::ExportOptions::default().max_example_bytes)]
         max_example_bytes: usize,
     },
+    /// Serve capture, verify, export, inspect and serve as MCP tools over stdio
+    Mcp,
 }
 
 #[derive(Subcommand)]
@@ -107,7 +111,7 @@ enum InspectCmd {
     Body {
         archive: PathBuf,
         url: String,
-        #[arg(long, default_value_t = 32768)]
+        #[arg(long, default_value_t = inspect::DEFAULT_MAX_BYTES)]
         max_bytes: usize,
     },
 }
@@ -129,16 +133,16 @@ struct CaptureArgs {
     #[arg(long)]
     no_default_excludes: bool,
     /// Stop after this many distinct UI states
-    #[arg(long, default_value_t = 50)]
+    #[arg(long, default_value_t = capture::Limits::default().max_states)]
     max_states: usize,
     /// Maximum number of actions from the start page
-    #[arg(short, long, default_value_t = 5)]
+    #[arg(short, long, default_value_t = capture::Limits::default().max_depth)]
     depth: usize,
     /// Maximum actions tried per state
-    #[arg(long, default_value_t = 30)]
+    #[arg(long, default_value_t = capture::Limits::default().max_actions)]
     max_actions: usize,
     /// Milliseconds to wait between actions
-    #[arg(long, default_value_t = 250)]
+    #[arg(long, default_value_t = millis(capture::Limits::default().delay))]
     delay: u64,
     /// Also click elements labelled delete/logout/pay/submit/... (off by default: they change server data)
     #[arg(long)]
@@ -162,10 +166,10 @@ struct CaptureArgs {
 struct VerifyArgs {
     archive: PathBuf,
     /// Number of random walks to check
-    #[arg(long, default_value_t = 32)]
+    #[arg(long, default_value_t = verify::Params::default().cases)]
     cases: u32,
     /// Maximum actions per walk
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = verify::Params::default().max_steps)]
     max_steps: usize,
     #[command(flatten)]
     settle: SettleArgs,
@@ -176,11 +180,16 @@ struct VerifyArgs {
 #[derive(Args)]
 struct SettleArgs {
     /// After an action, the page counts as settled once the network is idle this long (ms)
-    #[arg(long, default_value_t = 500)]
+    #[arg(long, default_value_t = millis(Settle::default().quiet))]
     quiet_ms: u64,
     /// Upper bound on waiting for a page to settle (ms)
-    #[arg(long, default_value_t = 10_000)]
+    #[arg(long, default_value_t = millis(Settle::default().max))]
     settle_max_ms: u64,
+}
+
+/// A default duration as the whole milliseconds a flag takes.
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 impl SettleArgs {
@@ -281,6 +290,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             bind,
         } => {
             serve::run(&archive, std::net::SocketAddr::new(bind, port), json).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Mcp => {
+            mcp::run().await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Export {
@@ -398,6 +411,7 @@ async fn capture(args: CaptureArgs, json: bool) -> Result<ExitCode> {
         filter,
         &args.browser.options()?,
         limits,
+        &|_, _| {},
     )
     .await?;
     if json {

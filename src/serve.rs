@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -31,6 +31,7 @@ use rcgen::{
 };
 use time::{Duration, OffsetDateTime};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
@@ -308,8 +309,8 @@ impl Certs {
 
 /// Everything a connection needs, shared across connection tasks.
 struct Proxy {
-    /// `--json`: stdout carries one document, so request logs go to stderr.
-    json: bool,
+    /// Stdout is taken (`--json` document, MCP transport): request logs go to stderr.
+    logs_to_stderr: bool,
     /// The capture's clock, for the determinism script injected into HTML.
     clock_ms: Option<i64>,
     dir: ArchiveDir,
@@ -319,13 +320,18 @@ struct Proxy {
 
 impl Proxy {
     fn log(&self, line: String) {
-        if self.json {
+        if self.logs_to_stderr {
             eprintln!("{line}");
         } else {
             println!("{line}");
         }
     }
 }
+
+/// Port `wret serve` and the MCP `serve_start` tool listen on by default.
+pub const DEFAULT_PORT: u16 = 8899;
+/// Address `wret serve` and the MCP `serve_start` tool listen on by default.
+pub const DEFAULT_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// Chromium switches that route a browser through the replica proxy at `proxy`
 /// (the caller adds its own `--user-data-dir`).
@@ -337,17 +343,36 @@ fn chromium_args(proxy: SocketAddr, spki: &str) -> Vec<String> {
     ]
 }
 
-/// What `wret serve --json` prints once, when the proxy is listening.
-#[derive(serde::Serialize)]
-struct Listening {
-    listen: String,
-    ca_cert: String,
-    ca_spki_sha256: String,
-    chromium_args: Vec<String>,
+/// Where the proxy listens and how a browser uses it: what `wret serve --json`
+/// prints once and what the MCP `serve_start` tool returns.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Listening {
+    pub listen: String,
+    pub ca_cert: String,
+    pub ca_spki_sha256: String,
+    pub chromium_args: Vec<String>,
 }
 
-/// Runs the proxy until Ctrl-C.
-pub async fn run(archive: &Path, addr: SocketAddr, json: bool) -> Result<()> {
+/// A proxy accepting connections in the background.
+pub struct Running {
+    pub listening: Listening,
+    /// The archive's root URL and exchange count, for the text banner.
+    root_url: String,
+    exchanges: usize,
+    accept: JoinHandle<Result<()>>,
+}
+
+impl Running {
+    /// Stops accepting connections and frees the port.
+    pub fn stop(self) -> Listening {
+        self.accept.abort();
+        self.listening
+    }
+}
+
+/// Binds `addr` and serves the archive in the background until [`Running::stop`].
+/// `logs_to_stderr`: stdout belongs to someone else, so request logs go to stderr.
+pub async fn start(archive: &Path, addr: SocketAddr, logs_to_stderr: bool) -> Result<Running> {
     let dir = ArchiveDir::open(archive)?;
     let (recorded, _) = dir.load()?;
     let ca = Ca::load_or_create(archive)?;
@@ -356,49 +381,66 @@ pub async fn run(archive: &Path, addr: SocketAddr, json: bool) -> Result<()> {
         .with_context(|| format!("listen on {addr}"))?;
     let local = listener.local_addr()?;
     let spki = ca.spki_sha256();
-    if json {
-        let listening = Listening {
-            listen: local.to_string(),
-            ca_cert: ca.cert_path.display().to_string(),
-            ca_spki_sha256: spki.clone(),
-            chromium_args: chromium_args(local, &spki),
-        };
-        println!("{}", serde_json::to_string(&listening)?);
-    } else {
-        println!(
-            "serving {} ({} recorded exchanges) as an HTTP proxy on http://{local}",
-            recorded.root_url,
-            recorded.exchanges.len()
-        );
-        println!("CA certificate: {}", ca.cert_path.display());
-        println!("CA SPKI sha256: {spki}");
-        // Chromium honours the SPKI list only with its own --user-data-dir, and sends
-        // localhost traffic past the proxy unless "<-loopback>" is in the bypass list.
-        println!("Chromium:");
-        println!(
-            "  chromium --user-data-dir=$(mktemp -d) --proxy-server=http://{local} --proxy-bypass-list='<-loopback>' --ignore-certificate-errors-spki-list={spki} {}",
-            recorded.root_url
-        );
-        println!(
-            "Other browsers: set the HTTP and HTTPS proxy to {local} and trust {} as a certificate authority.",
-            ca.cert_path.display()
-        );
-        println!("Ctrl-C to stop.");
-    }
+    let listening = Listening {
+        listen: local.to_string(),
+        ca_cert: ca.cert_path.display().to_string(),
+        ca_spki_sha256: spki.clone(),
+        chromium_args: chromium_args(local, &spki),
+    };
+    let root_url = recorded.root_url.clone();
+    let exchanges = recorded.exchanges.len();
     let proxy = Arc::new(Proxy {
-        json,
+        logs_to_stderr,
         clock_ms: recorded.clock_ms,
         dir,
         replica: Replica::new(recorded.exchanges),
         certs: Certs::new(ca)?,
     });
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                tokio::spawn(serve_plain(proxy.clone(), stream));
-            }
-            _ = tokio::signal::ctrl_c() => return Ok(()),
+    let accept = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await?;
+            tokio::spawn(serve_plain(proxy.clone(), stream));
+        }
+    });
+    Ok(Running {
+        listening,
+        root_url,
+        exchanges,
+        accept,
+    })
+}
+
+/// Runs the proxy until Ctrl-C.
+pub async fn run(archive: &Path, addr: SocketAddr, json: bool) -> Result<()> {
+    let mut running = start(archive, addr, json).await?;
+    let l = &running.listening;
+    if json {
+        println!("{}", serde_json::to_string(l)?);
+    } else {
+        println!(
+            "serving {} ({} recorded exchanges) as an HTTP proxy on http://{}",
+            running.root_url, running.exchanges, l.listen
+        );
+        println!("CA certificate: {}", l.ca_cert);
+        println!("CA SPKI sha256: {}", l.ca_spki_sha256);
+        // Chromium honours the SPKI list only with its own --user-data-dir, and sends
+        // localhost traffic past the proxy unless "<-loopback>" is in the bypass list.
+        println!("Chromium:");
+        println!(
+            "  chromium --user-data-dir=$(mktemp -d) --proxy-server=http://{} --proxy-bypass-list='<-loopback>' --ignore-certificate-errors-spki-list={} {}",
+            l.listen, l.ca_spki_sha256, running.root_url
+        );
+        println!(
+            "Other browsers: set the HTTP and HTTPS proxy to {} and trust {} as a certificate authority.",
+            l.listen, l.ca_cert
+        );
+        println!("Ctrl-C to stop.");
+    }
+    tokio::select! {
+        accepted = &mut running.accept => accepted.context("proxy task")?,
+        _ = tokio::signal::ctrl_c() => {
+            running.stop();
+            Ok(())
         }
     }
 }

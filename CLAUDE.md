@@ -41,6 +41,7 @@ Functional core (pure, unit-tested) vs imperative shell (browser I/O):
 | `src/capture.rs` | breadth-first exploration that builds the state graph |
 | `src/verify.rs` | proptest property over random walks; coverage report |
 | `src/serve.rs` | `wret serve`: HTTP forward proxy with TLS interception (per-archive CA, per-host leaf certs); pure core `Replica::answer`, `response_headers`, `target_url` |
+| `src/mcp.rs` | `wret mcp`: rmcp stdio server; each tool calls the CLI command's function and returns its `--json` document; errors start with the failure class |
 | `src/main.rs` | clap CLI: `capture`, `browse`, `verify`, `apis [--openapi FILE]`, `serve` |
 
 Decisions to keep:

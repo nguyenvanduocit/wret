@@ -26,6 +26,9 @@ pub fn gaps(dir: &ArchiveDir) -> Result<Vec<Gap>> {
     Ok(load_index(dir)?.gaps)
 }
 
+/// How much of a body `read_body` returns unless asked for more.
+pub const DEFAULT_MAX_BYTES: usize = 32768;
+
 #[derive(Debug, Serialize)]
 pub struct Body {
     pub url: String,

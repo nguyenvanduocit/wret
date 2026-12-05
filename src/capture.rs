@@ -34,6 +34,24 @@ pub struct Limits {
     pub sourcemaps: SourceMaps,
 }
 
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_states: 50,
+            max_depth: 5,
+            max_actions: 30,
+            delay: Duration::from_millis(250),
+            settle: Settle::default(),
+            click_everything: false,
+            screenshots: true,
+            sourcemaps: SourceMaps::InScope,
+        }
+    }
+}
+
+/// Called once per new state with its id and URL (MCP progress notifications).
+pub type OnState<'a> = &'a (dyn Fn(StateId, &str) + Send + Sync);
+
 /// Which source maps capture fetches after exploring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceMaps {
@@ -58,6 +76,7 @@ pub async fn run(
     filter: UrlFilter,
     browser: &BrowserOptions,
     limits: Limits,
+    on_state: OnState<'_>,
 ) -> Result<Summary> {
     let dir = ArchiveDir::create(out)?;
     let clock_ms = now_ms();
@@ -81,6 +100,7 @@ pub async fn run(
         clicked_links: HashSet::new(),
         at: None,
         report: CaptureReport::default(),
+        on_state,
     };
     let explored = tokio::select! {
         r = explorer.explore(root) => r,
@@ -138,6 +158,7 @@ struct Explorer<'a> {
     nav_cache: HashMap<String, (StateId, Vec<RequestRef>)>,
     /// Link targets already followed by clicking.
     clicked_links: HashSet<String>,
+    on_state: OnState<'a>,
     /// State the tab is in right now, if known.
     at: Option<StateId>,
     report: CaptureReport,
@@ -414,6 +435,7 @@ impl Explorer<'_> {
         let (id, new) = self.graph.intern(&obs.url, &obs.title, &obs.fingerprint);
         if new {
             eprintln!("state {id}: {} — {}", obs.url, obs.title);
+            (self.on_state)(id, &obs.url);
             self.save_snapshot(id, &obs).await?;
         }
         self.graph.record_calls(from, action, id, requests.clone());

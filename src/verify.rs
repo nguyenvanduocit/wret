@@ -31,6 +31,16 @@ pub struct Params {
     pub settle: Settle,
 }
 
+impl Default for Params {
+    fn default() -> Self {
+        Params {
+            cases: 32,
+            max_steps: 8,
+            settle: Settle::default(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub edges_total: usize,

@@ -16,6 +16,15 @@ pub struct Settle {
     pub max: Duration,
 }
 
+impl Default for Settle {
+    fn default() -> Self {
+        Settle {
+            quiet: Duration::from_millis(500),
+            max: Duration::from_secs(10),
+        }
+    }
+}
+
 /// What the page shows right now.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Observation {

@@ -784,6 +784,14 @@ pub struct ExportOptions {
     pub max_example_bytes: usize,
 }
 
+impl Default for ExportOptions {
+    fn default() -> Self {
+        ExportOptions {
+            max_example_bytes: 65536,
+        }
+    }
+}
+
 fn put(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
