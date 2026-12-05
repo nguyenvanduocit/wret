@@ -454,7 +454,13 @@ async fn browse(archive: &std::path::Path, opts: &BrowserOptions, json: bool) ->
         ..opts.clone()
     };
     let mut session = Session::launch(&opts, recorded.clock_ms).await?;
-    let misses = session.replay(dir, recorded.exchanges).await?;
+    let never_finished = recorded
+        .report
+        .map(|r| r.never_finished)
+        .unwrap_or_default();
+    let misses = session
+        .replay(dir, recorded.exchanges, never_finished)
+        .await?;
     session.goto(&recorded.root_url).await?;
     let replaying = format!(
         "replaying {} offline — close the window to exit",

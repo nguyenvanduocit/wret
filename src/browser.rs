@@ -256,7 +256,14 @@ impl Session {
     }
 
     /// Answers every request from the archive; nothing reaches the network.
-    pub async fn replay(&mut self, dir: ArchiveDir, exchanges: Vec<Exchange>) -> Result<Misses> {
+    /// An unrecorded request to a `never_finished` URL (without query) is held
+    /// open, as the live server held it.
+    pub async fn replay(
+        &mut self,
+        dir: ArchiveDir,
+        exchanges: Vec<Exchange>,
+        never_finished: Vec<String>,
+    ) -> Result<Misses> {
         let misses = Misses::default();
         let index = ReplayIndex::new(&exchanges);
         let mut paused = self.page.event_listener::<EventRequestPaused>().await?;
@@ -273,6 +280,7 @@ impl Session {
             exchanges,
             dir,
             misses: misses.clone(),
+            never_finished,
         };
         self.tasks.push(tokio::spawn(async move {
             while let Some(event) = paused.next().await {
@@ -316,6 +324,25 @@ impl Session {
             );
         }
         slow.into_iter().map(|r| r.url).collect()
+    }
+
+    /// URLs (without query) learned as never finishing, sorted.
+    pub fn never_finished(&self) -> Vec<String> {
+        let mut urls: Vec<String> = self
+            .persistent
+            .lock()
+            .map(|p| p.iter().cloned().collect())
+            .unwrap_or_default();
+        urls.sort();
+        urls
+    }
+
+    /// Treats `urls` (without query) as never finishing from the start, so
+    /// settle does not wait for them.
+    pub fn expect_open(&self, urls: &[String]) {
+        if let Ok(mut persistent) = self.persistent.lock() {
+            persistent.extend(urls.iter().cloned());
+        }
     }
 
     /// URLs of requests that failed to load since the last call.
@@ -689,6 +716,8 @@ struct Replayer {
     exchanges: Vec<Exchange>,
     dir: ArchiveDir,
     misses: Misses,
+    /// URLs (without query) the live site never answered during capture.
+    never_finished: Vec<String>,
 }
 
 /// A response to send back to the page.
@@ -724,6 +753,8 @@ impl Replayer {
         };
         let sent = match reply {
             Ok(Some(reply)) => fulfill(page, event, reply).await,
+            // Left paused: the page waits on it as it waited on the live server.
+            Ok(None) if held_open(&req.url, &self.never_finished) => Ok(()),
             Ok(None) => {
                 self.misses.push(Miss {
                     method: req.method.clone(),
@@ -803,6 +834,12 @@ async fn fail(page: &Page, event: &EventRequestPaused) -> Result<()> {
     ))
     .await?;
     Ok(())
+}
+
+/// Whether replay holds an unrecorded request to `url` open: the live site
+/// never answered its URL (without query) during capture.
+fn held_open(url: &str, never_finished: &[String]) -> bool {
+    never_finished.contains(&strip_query(url))
 }
 
 fn strip_query(url: &str) -> String {
@@ -938,6 +975,16 @@ mod tests {
         let log: Vec<String> = rec.take_log().into_iter().map(|r| r.url).collect();
         assert_eq!(log, ["http://h/b", "http://h/a", "http://h/a"]);
         assert!(rec.take_log().is_empty());
+    }
+
+    #[test]
+    fn held_open_matches_never_finished_urls_without_query() {
+        let never = vec!["http://h/poll".to_string()];
+        assert!(held_open("http://h/poll?since=3", &never));
+        assert!(held_open("http://h/poll", &never));
+        assert!(!held_open("http://h/poll2", &never));
+        assert!(!held_open("http://h/other?x=http://h/poll", &never));
+        assert!(!held_open("http://h/poll", &[]));
     }
 
     #[test]

@@ -13,7 +13,7 @@ document.getElementById('more').onclick = async () => {
   document.getElementById('r2').textContent = await range('bytes=6-10');
 };
 
-// Slow request that finishes a few seconds after load.
+// Long-poll request that never finishes while the page is open.
 fetch('/poll').catch(() => {});
 
 // Cross-site iframe (127.0.0.1 vs localhost are different sites).

@@ -52,12 +52,15 @@ Errors from any command with `--json`:
     "slow": [],
     "failed": [],
     "excluded": [],
-    "sourcemaps_missing": []
+    "sourcemaps_missing": [],
+    "never_finished": []
   }
 }
 ```
 
-`slow`, `failed`, `excluded`, `sourcemaps_missing` are URL lists. `excluded` holds
+`slow`, `failed`, `excluded`, `sourcemaps_missing`, `never_finished` are URL lists.
+`never_finished` holds requests (URL without query, sorted) still open when a settle
+timed out and of a kind that may stay open (long-poll, stream); replay holds them open. `excluded` holds
 same-origin links left out by `--include`/`--exclude` or the default deny list;
 links to other origins are never explored and not listed.
 

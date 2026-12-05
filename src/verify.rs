@@ -78,7 +78,12 @@ pub async fn run(archive: &Path, browser: &BrowserOptions, params: Params) -> Re
     // one test case cannot leak state into the next.
     let origins = origins_of(archive.exchanges.iter().map(|e| e.url.as_str()));
     let mut session = Session::launch(browser, archive.clock_ms).await?;
-    let misses = session.replay(dir, archive.exchanges).await?;
+    let never_finished = archive.report.map(|r| r.never_finished).unwrap_or_default();
+    // Settle ignores them at once instead of waiting `settle-max` every time.
+    session.expect_open(&never_finished);
+    let misses = session
+        .replay(dir, archive.exchanges, never_finished)
+        .await?;
     let ctx = Arc::new(Ctx {
         session,
         misses: misses.clone(),

@@ -1,8 +1,7 @@
 """Fixture server for the wret end-to-end test.
 
-Static files with HTTP Range support, plus /poll: a slow request (3s, inside
-the settle window, so capture records it), /hang: a request that stays open
-(long-poll; only hang.html asks for it), and /r/<id>.json: any id answers `{}`
+Static files with HTTP Range support, plus /poll: a long-poll request that
+stays open (like chat or live-update endpoints), and /r/<id>.json: any id answers `{}`
 (the page rand.html builds the id with crypto.randomUUID). HTML documents carry
 `Content-Security-Policy: connect-src 'self'`, and /csp.js names its source map
 on the other fixture server (PORT+1) in a `SourceMap` header: the page itself
@@ -21,12 +20,8 @@ class Handler(SimpleHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path.split("?")[0] == "/hang":
-            time.sleep(60)
-            self._send(200, b"{}", "application/json")
-            return
         if self.path.startswith("/poll"):
-            time.sleep(3)
+            time.sleep(30)
             self._send(200, b"{}", "application/json")
             return
         if re.fullmatch(r"/r/[^/?]+\.json(\?.*)?", self.path):

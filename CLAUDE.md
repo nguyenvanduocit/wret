@@ -79,6 +79,8 @@ Decisions to keep:
 - Settle learns a request as "never finishes" only when its kind can stay open
   (XHR, fetch, media). Documents, scripts, styles, images and fonts always finish;
   one still loading at the timeout is a slow server, reported and waited for again.
+- Requests learned as never finishing are stored in the report (`never_finished`) and
+  held open in replay (left paused, no `Miss`); verify seeds settle with them.
 - The requests each UI action made are stored beside the edges in `Graph.calls`
   (keyed by from-state and action); the first traversal wins, later repeats of the
   same action are not recorded again.

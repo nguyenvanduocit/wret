@@ -32,6 +32,7 @@ Added:
 
 Fixed:
 
+* verify failed on sites with a long-poll request the server never answers during capture: such requests are now stored in the capture report (`never_finished`, gap `never_finished`) and held open in replay like the live site
 * pages that build URLs from random ids or the clock (`/builder/<id>`, `?2026-11-5-7-24`) missed in replay: every document now gets a fixed random seed and the capture's clock
 * on media-heavy sites, slow images and scripts were taken for never-ending requests and later skipped, and one large video held up recording of everything behind it, so resources were lost
 * browser flags were passed with a doubled `--` and ignored by Chromium (`--proxy`, `--user-agent`, CloakBrowser `--fingerprint`)

@@ -120,6 +120,7 @@ pub async fn run(
     report.slow = dedup(report.slow);
     report.failed = dedup(report.failed);
     report.excluded = dedup(report.excluded);
+    report.never_finished = session.never_finished();
     let archive = Archive {
         format: FORMAT,
         root_url: root.to_string(),
@@ -289,12 +290,16 @@ impl Explorer<'_> {
 
     /// Writes the archive as it stands, so an interrupted capture keeps its work.
     fn save_progress(&self) -> Result<()> {
+        let report = CaptureReport {
+            never_finished: self.session.never_finished(),
+            ..self.report.clone()
+        };
         let archive = Archive {
             format: FORMAT,
             root_url: self.root_url.clone(),
             clock_ms: Some(self.clock_ms),
             exchanges: self.recording.snapshot(),
-            report: Some(self.report.clone()),
+            report: Some(report),
         };
         self.dir.save(&archive, &self.graph)
     }

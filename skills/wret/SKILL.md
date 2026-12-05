@@ -84,6 +84,7 @@ flag the fix names:
 | `excluded` | `--include / --no-default-excludes` |
 | `sourcemap_missing` | `map not served (or needs login: --profile-dir)` |
 | `missing_section` | `recapture with this wret` |
+| `never_finished` | `expected: replay holds it open like the live site` |
 
 Judgement calls:
 - `--click-everything` clicks delete/logout/pay/submit labels and changes server
@@ -92,6 +93,8 @@ Judgement calls:
   to log in. They run `wret capture <URL> --headed --profile-dir <profile>` and
   log in in the browser window; later captures pass the same `--profile-dir`.
   Never guess or type credentials yourself.
+- `never_finished` (one per URL, `detail` is the URL) is no defect: the live
+  site never answers that request (long-poll, stream). Nothing to recapture.
 - A gap you cannot close is fine: report it to the user with its `detail`.
 
 ### 3. Verify until PASS
@@ -105,8 +108,8 @@ The report has `edges_covered`/`edges_total`, `states_covered`/`states_total`,
 `minor_misses` (images, fonts, media not in the archive). On FAIL, recapture with
 the flag the reason points to (a slow resource → `--settle-max-ms`) and verify
 again. Stop after two attempts that fail the same way and tell the user why.
-Known limitation: a long-poll request the server never answered during capture
-is reported by verify as a critical miss.
+A long-poll request the server never answered during capture is held open in
+verify, as the live site held it (gap `never_finished`).
 
 ### 4. Export, then start from INDEX.md
 

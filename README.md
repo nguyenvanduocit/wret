@@ -114,7 +114,8 @@ out/
 
 The gaps section lists what capture could not do (skipped clicks, state limit,
 slow or failed requests, excluded pages, missing source maps) and the flag that
-fixes each. For a quick answer without exporting:
+fixes each, plus requests the site never answers (long-poll), which replay holds
+open as expected. For a quick answer without exporting:
 
 ```
 wret inspect screens archive
@@ -210,7 +211,8 @@ The profile keeps cookies between runs. Pass the same `--profile-dir` to later r
   keeps the profile (your login) untouched.
 - **Settling.** After an action the page counts as settled once the network is
   idle. An XHR, fetch or media request still open when the wait times out
-  (long-poll, streaming) is remembered and ignored afterwards; WebSocket and
+  (long-poll, streaming) is remembered and ignored afterwards, stored in the
+  capture report, and held open in replay like the live site; WebSocket and
   EventSource never count. Pages, scripts, styles, images and fonts still loading
   at the timeout come from a slow server: capture names them and moves on, so
   raise `--settle-max-ms` for heavy sites.

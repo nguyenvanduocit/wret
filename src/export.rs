@@ -502,6 +502,13 @@ fn gaps(archive: &Archive, graph: &Graph) -> Vec<Gap> {
                 gaps.push(gap(kind, listed(what, urls), fix));
             }
         }
+        for url in &r.never_finished {
+            gaps.push(gap(
+                "never_finished",
+                url.clone(),
+                "expected: replay holds it open like the live site",
+            ));
+        }
     }
     let fix = "recapture with this wret";
     if graph.calls.is_empty() && !graph.edges.is_empty() {
@@ -1313,6 +1320,36 @@ mod tests {
         anyhow::ensure!(written == ["sources/a.test/src/x/y.ts"], "{got:?}");
         anyhow::ensure!(got.len() == 2);
         Ok(())
+    }
+
+    #[test]
+    fn never_finished_requests_are_one_gap_each() {
+        let archive = Archive {
+            format: crate::archive::FORMAT,
+            root_url: "https://a.com/".into(),
+            clock_ms: None,
+            exchanges: vec![],
+            report: Some(CaptureReport {
+                never_finished: vec!["https://a.com/poll".into(), "https://a.com/sse".into()],
+                ..CaptureReport::default()
+            }),
+        };
+        let got: Vec<(String, String, String)> = gaps(&archive, &Graph::default())
+            .into_iter()
+            .map(|g| (g.kind, g.detail, g.fix))
+            .collect();
+        let fix = "expected: replay holds it open like the live site".to_string();
+        assert_eq!(
+            got,
+            [
+                (
+                    "never_finished".into(),
+                    "https://a.com/poll".into(),
+                    fix.clone()
+                ),
+                ("never_finished".into(), "https://a.com/sse".into(), fix),
+            ]
+        );
     }
 
     #[test]

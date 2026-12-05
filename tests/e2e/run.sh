@@ -53,6 +53,26 @@ if missing:
 print("all expected resources recorded")
 EOF
 
+echo "== a request that never finishes is reported"
+grep -q "never finishes loading, ignored from now on: http://127.0.0.1:$port/poll" "$work/capture.log" \
+  || fail "capture did not log the never-finishing /poll request"
+python3 - "$work/archive/archive.json" "http://127.0.0.1:$port/poll" <<'EOF10'
+import json, sys
+never = json.load(open(sys.argv[1]))["report"]["never_finished"]
+if sys.argv[2] not in never:
+    sys.exit(f"{sys.argv[2]} not in report.never_finished: {never}")
+print(f"report.never_finished: {never}")
+EOF10
+"$wret" inspect gaps "$work/archive" --json > "$work/gaps.json"
+python3 - "$work/gaps.json" "http://127.0.0.1:$port/poll" <<'EOF11'
+import json, sys
+gaps = json.load(open(sys.argv[1]))
+want = {"kind": "never_finished", "detail": sys.argv[2], "fix": "expected: replay holds it open like the live site"}
+if want not in gaps:
+    sys.exit(f"no never_finished gap for /poll: {gaps}")
+print("inspect gaps: never_finished gap for /poll")
+EOF11
+
 echo "== excluded lists only same-origin links the flags can bring in"
 python3 - "$work/archive/archive.json" <<'EOF'
 import json, sys
@@ -183,13 +203,6 @@ if not d["listen"] or not d["chromium_args"]:
     sys.exit(f"unexpected listening document: {d}")
 print("serve --json: stdout is exactly one JSON document")
 EOF6
-
-echo "== capture ignores a request that never finishes"
-"$wret" capture "http://127.0.0.1:$port/hang.html" -o "$work/hang-archive" "${browser_args[@]}" 2> "$work/hang.log" \
-  || { cat "$work/hang.log" >&2; fail "capture of a long-poll page failed"; }
-grep -q "never finishes loading, ignored from now on: http://127.0.0.1:$port/hang" "$work/hang.log" \
-  || fail "capture did not report the never-finishing /hang request"
-echo "capture: a long-poll request is ignored after the settle timeout"
 
 echo "== the seeded uuid is the same in a second capture"
 "$wret" capture "http://127.0.0.1:$port/rand.html" -o "$work/rand-archive" --depth 0 "${browser_args[@]}" 2> "$work/rand.log" \

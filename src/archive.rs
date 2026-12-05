@@ -92,6 +92,11 @@ pub struct CaptureReport {
     /// deny list. Links to other origins are not listed.
     pub excluded: Vec<String>,
     pub sourcemaps_missing: Vec<String>,
+    /// Requests that were still open when a settle timed out and may stay open
+    /// by design (long-poll, streams): URLs without query, sorted. Replay holds
+    /// them open instead of reporting them missing.
+    #[serde(default)]
+    pub never_finished: Vec<String>,
 }
 
 /// Content hash used to name body files.
