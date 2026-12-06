@@ -123,4 +123,42 @@ mod tests {
         assert_eq!(scope("mailto:a@example.com")?, Scope::OffOrigin);
         Ok(())
     }
+
+    #[test]
+    fn default_deny_list_matches_paths_and_queries_not_prefixes() -> Result<()> {
+        let root = Url::parse("https://example.com/")?;
+        let f = UrlFilter::new(&root, &[], &[], true)?;
+        let scope = |u: &str| Url::parse(u).map(|u| f.scope(&u));
+        for denied in [
+            "https://example.com/LOGIN",
+            "https://example.com/logout?next=/",
+            "https://example.com/wiki/Special:Random",
+            "https://example.com/index.php?title=Special:Search",
+            "https://example.com/index.php?title=Main&action=edit",
+            "https://example.com/wp-admin/",
+        ] {
+            assert_eq!(scope(denied)?, Scope::Excluded, "{denied}");
+        }
+        for allowed in [
+            "https://example.com/login-help",
+            "https://example.com/index.php?title=Main&action=view",
+            "https://example.com/wiki/Main_Page",
+        ] {
+            assert_eq!(scope(allowed)?, Scope::In, "{allowed}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn with_origin_moves_scope_and_keeps_rules() -> Result<()> {
+        let root = Url::parse("https://www.example.com/")?;
+        let f = UrlFilter::new(&root, &[], &["/private".into()], true)?
+            .with_origin(&Url::parse("https://example.com/home")?);
+        let scope = |u: &str| Url::parse(u).map(|u| f.scope(&u));
+        assert_eq!(scope("https://example.com/docs")?, Scope::In);
+        assert_eq!(scope("https://example.com/private/x")?, Scope::Excluded);
+        assert_eq!(scope("https://example.com/login")?, Scope::Excluded);
+        assert_eq!(scope("https://www.example.com/docs")?, Scope::OffOrigin);
+        Ok(())
+    }
 }

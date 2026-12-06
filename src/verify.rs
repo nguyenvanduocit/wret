@@ -316,4 +316,32 @@ mod tests {
         assert_eq!(v["held_open"][0]["url"], "http://a/poll");
         Ok(())
     }
+
+    #[test]
+    fn max_out_degree_is_widest_branching_and_never_zero() {
+        let mut g = Graph::default();
+        g.intern("https://a/", "", "root");
+        // A root with no transitions still yields picks `0..1`: an empty range
+        // would make the proptest strategy unusable.
+        assert_eq!(max_out_degree(&g), 1);
+        g.intern("https://a/b", "", "b");
+        for sel in ["#x", "#y", "#z"] {
+            g.add_edge(
+                0,
+                Action::Click {
+                    selector: sel.into(),
+                    label: sel.into(),
+                },
+                1,
+            );
+        }
+        g.add_edge(
+            1,
+            Action::Navigate {
+                url: "https://a/".into(),
+            },
+            0,
+        );
+        assert_eq!(max_out_degree(&g), 3);
+    }
 }
