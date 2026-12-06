@@ -29,7 +29,11 @@ pub struct Limits {
     pub max_actions: usize,
     pub delay: Duration,
     pub settle: Settle,
+    /// Also click data-changing labels and submit POST forms and forms with
+    /// such labels.
     pub click_everything: bool,
+    /// `--fill NAME=VALUE`: the value typed into fields with that `name` or `id`.
+    pub fill: Vec<(String, String)>,
     /// Save a full-page PNG of every new state.
     pub screenshots: bool,
     pub sourcemaps: SourceMaps,
@@ -44,6 +48,7 @@ impl Default for Limits {
             delay: Duration::from_millis(250),
             settle: Settle::default(),
             click_everything: false,
+            fill: Vec::new(),
             screenshots: true,
             sourcemaps: SourceMaps::InScope,
         }
@@ -376,8 +381,8 @@ impl Explorer<'_> {
         done
     }
 
-    /// In-scope actions available in `state`: clicks first (they need the tab
-    /// in `state`), then navigations (they do not).
+    /// In-scope actions available in `state`: clicks and form fills first
+    /// (they need the tab in `state`), then navigations (they do not).
     async fn actions_from(&mut self, state: StateId) -> Result<Vec<Action>> {
         if !self.reach(state).await? {
             return Ok(Vec::new());
@@ -420,6 +425,24 @@ impl Explorer<'_> {
                 }
             }
         }
+        for form in probe::forms(self.session).await? {
+            if form.has_password() {
+                // Logging in is the user's job (`--headed --profile-dir`).
+                eprintln!("skip form {:?}: it has a password field", form.label);
+                continue;
+            }
+            if !self.limits.click_everything
+                && (form.method == "post" || self.danger.is_match(&form.label))
+            {
+                self.report.skipped_dangerous += 1;
+                continue;
+            }
+            if let Some(action) = form.action(&self.limits.fill)
+                && seen.insert(action.clone())
+            {
+                clicks.push(action);
+            }
+        }
         clicks.extend(navs);
         clicks.truncate(self.limits.max_actions);
         Ok(clicks)
@@ -449,7 +472,7 @@ impl Explorer<'_> {
         if new {
             let mut path = match action {
                 Action::Navigate { .. } => Vec::new(),
-                Action::Click { .. } => self.paths[from].clone(),
+                Action::Click { .. } | Action::Fill { .. } => self.paths[from].clone(),
             };
             path.push(action.clone());
             self.paths.push(path);

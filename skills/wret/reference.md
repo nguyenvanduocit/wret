@@ -89,7 +89,12 @@ On a difference (exit 1):
 "minor_misses": [{"method": "GET", "url": "https://...", "resource_type": "Image"}]
 ```
 
-An action is `{"kind": "click", "selector", "label"}` or `{"kind": "navigate", "url"}`.
+An action is `{"kind": "click", "selector", "label"}`, `{"kind": "navigate", "url"}`, or
+`{"kind": "fill", "selector", "label", "fields": [{"selector", "name", "value"}]}` (set each
+field, then submit the form at `selector`, or press Enter in it when it is a lone field).
+Capture types `--fill NAME=VALUE` values (MCP `fill`) into fields of that name, else a
+sample per type (`test`, `user@example.com`, `1`, ...); `flows.md` shows it as
+`fill 'Find' (q=test)`. `skipped_dangerous` counts skipped clicks and POST forms.
 `held_open` lists requests (`{method, url, resource_type}`, each once) replay held
 open because the live site never answered them during capture (`never_finished`);
 they are expected and never fail verify. The text output prints each as

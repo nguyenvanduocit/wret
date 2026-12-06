@@ -451,7 +451,7 @@ fn gaps(archive: &Archive, graph: &Graph) -> Vec<Gap> {
     if let Some(r) = &archive.report {
         if r.skipped_dangerous > 0 {
             let detail = format!(
-                "{} clicks on data-changing labels skipped",
+                "{} clicks on data-changing labels or POST forms skipped",
                 r.skipped_dangerous
             );
             gaps.push(gap("skipped_dangerous", detail, "--click-everything"));
@@ -615,6 +615,13 @@ fn action_text(action: &Action) -> String {
     match action {
         Action::Click { label, .. } => format!("click '{label}'"),
         Action::Navigate { url } => format!("open {url}"),
+        Action::Fill { label, fields, .. } => {
+            let values: Vec<String> = fields
+                .iter()
+                .map(|f| format!("{}={}", f.name, f.value))
+                .collect();
+            format!("fill '{label}' ({})", values.join(", "))
+        }
     }
 }
 

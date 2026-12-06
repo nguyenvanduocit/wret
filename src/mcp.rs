@@ -52,8 +52,10 @@ pub struct CaptureParams {
     max_states: Option<usize>,
     /// Maximum number of actions from the start page (default 5)
     depth: Option<usize>,
-    /// Also click elements labelled delete/logout/pay/submit/... (they change server data)
+    /// Also click elements labelled delete/logout/pay/submit/... and submit POST forms (they change server data)
     click_everything: Option<bool>,
+    /// Value to type into form fields by field name (or id), e.g. {"q": "shoes"}; other fields get a sample value for their type
+    fill: Option<std::collections::BTreeMap<String, String>>,
     /// Persistent browser profile directory, e.g. one logged in with `wret capture --headed --profile-dir`
     profile_dir: Option<PathBuf>,
 }
@@ -131,6 +133,7 @@ impl Wret {
             max_states: p.max_states.unwrap_or(defaults.max_states),
             max_depth: p.depth.unwrap_or(defaults.max_depth),
             click_everything: p.click_everything.unwrap_or(defaults.click_everything),
+            fill: p.fill.unwrap_or_default().into_iter().collect(),
             ..defaults
         };
         let browser = BrowserOptions {

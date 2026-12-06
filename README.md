@@ -195,7 +195,8 @@ The profile keeps cookies between runs. Pass the same `--profile-dir` to later r
 | `-d, --depth` | 5 | maximum actions from the start page |
 | `--max-actions` | 30 | actions tried per state |
 | `--delay` | 250 | ms between actions |
-| `--click-everything` | off | also click delete/logout/pay/submit/... labels |
+| `--click-everything` | off | also click delete/logout/pay/submit/... labels and submit POST forms |
+| `--fill NAME=VALUE` | | type VALUE into form fields named NAME (repeatable); other fields get a sample value |
 | `--quiet-ms` / `--settle-max-ms` | 500 / 10000 | when a page counts as settled after an action |
 | `-p, --proxy`, `-a, --user-agent`, `-H, --header` | | network identity |
 
@@ -206,7 +207,14 @@ The profile keeps cookies between runs. Pass the same `--profile-dir` to later r
   split states. From each state the explorer clicks interactive elements and
   follows same-origin links. Each link target is clicked once as a real user
   would (so client-side routers such as Next.js `<Link>` fetch their data) and
-  is then reused through a navigation cache. After every action the page is
+  is then reused through a navigation cache. Forms (search, filters) are filled
+  and submitted: each visible text field gets a fixed sample for its type
+  (`test`, `user@example.com`, `1`, `2024-01-01`, ...) or the `--fill` value for
+  its name, a `<select>` its first other option, then the form is submitted
+  (`requestSubmit`); a field outside any form gets an Enter key press. Verify
+  types the same values. Forms with a password field are never filled, and
+  POST forms or forms whose button reads submit/send/pay/... only with
+  `--click-everything`. After every action the page is
   scrolled to the bottom and back, so lazy images and content that loads on
   scroll are recorded. If the start page redirects to another origin
   (`www.` → apex), exploration follows it.
@@ -250,6 +258,7 @@ The profile keeps cookies between runs. Pass the same `--profile-dir` to later r
 - Replay-only: actions that were never explored, or server state that changes
   (a cart after adding an item), work only as far as the recording goes.
 - WebSockets and server-sent event streams are not recorded.
-- Requests from popups and new tabs are not intercepted, and forms are not filled in.
-- Destructive-looking clicks are skipped unless `--click-everything` is set.
+- Requests from popups and new tabs are not intercepted, and checkboxes, radio buttons and file inputs are not filled in.
+- Destructive-looking clicks and POST forms are skipped unless `--click-everything` is set;
+  forms with a password field are never filled (log in with `--headed --profile-dir`).
   Capture only sites you are allowed to copy.

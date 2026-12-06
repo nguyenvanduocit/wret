@@ -35,6 +35,7 @@ Functional core (pure, unit-tested) vs imperative shell (browser I/O):
 | `src/archive.rs` | core + disk: `Exchange`, `RequestKey`, `ReplayIndex` (request → recording), `request_variant` (Next.js RSC), `api_endpoints`, `ArchiveDir` (archive.json, graph.json, content-addressed `bodies/`) |
 | `src/graph.rs` | core: UI states, actions (`Navigate`, `Click`), edges, `walk(picks)`, page `fingerprint` |
 | `src/openapi.rs` | core: `build_spec`, OpenAPI 3.1 from recorded XHR/fetch exchanges (path templating, query params, JSON schema inference) |
+| `src/fill.rs` | core: forms the page lists (`Form`, `Input`), `sample_value` per field type, `--fill NAME=VALUE` overrides → `Action::Fill` |
 | `src/filter.rs` | core: exploration scope (same origin, include/exclude, default deny list) |
 | `src/browser.rs` | shell: launch CloakBrowser, `record` (Fetch at response stage), `replay` (Fetch at request stage), `settle` (network idle) |
 | `src/probe.rs` | shell: JS run in the page (list candidates, click, observe) |
@@ -79,6 +80,11 @@ Decisions to keep:
 - Settle learns a request as "never finishes" only when its kind can stay open
   (XHR, fetch, media). Documents, scripts, styles, images and fonts always finish;
   one still loading at the timeout is a slow server, reported and waited for again.
+- `Action::Fill` sets every field through the native value setter plus `input`/`change`
+  events, then submits in one action (`requestSubmit()`, or Enter on a lone field):
+  input values are not in the fingerprint, so a fill without submit would not reach a
+  new state. Values live in the action, so verify types what capture typed. Password
+  forms are never filled; POST forms count as dangerous (`--click-everything`).
 - Requests learned as never finishing are stored in the report (`never_finished`) and
   held open in replay (left paused, listed in verify's `held_open`, never a failure);
   verify seeds settle with them. A URL that was recorded after all gets no gap.
