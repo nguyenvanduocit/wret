@@ -53,6 +53,22 @@ if missing:
 print("all expected resources recorded")
 EOF
 
+echo "== WebSocket and server-sent event streams recorded"
+python3 - "$work/archive/archive.json" "$port" <<'EOF12'
+import json, sys
+port = sys.argv[2]
+streams = json.load(open(sys.argv[1]))["streams"]
+ws = [s for s in streams if s["kind"] == "WebSocket" and s["url"] == f"ws://127.0.0.1:{port}/ws"]
+want = [{"sent": False, "data": "hello from ws"}, {"sent": True, "data": "ping"}, {"sent": False, "data": "echo:ping"}]
+if not ws or sorted(map(json.dumps, ws[0]["frames"])) != sorted(map(json.dumps, want)) or ws[0]["frames"][-1] != want[-1]:
+    sys.exit(f"WebSocket /ws not recorded as {want}: {streams}")
+sse = [s for s in streams if s["kind"] == "EventSource" and s["url"] == f"http://127.0.0.1:{port}/events"]
+events = [(e["event"], e["data"]) for e in sse[0]["events"]] if sse else None
+if events != [("message", "first event"), ("update", "second event")]:
+    sys.exit(f"EventSource /events not recorded with its two events: {streams}")
+print(f"streams: /ws with {len(ws[0]['frames'])} frames, /events with {len(events)} events")
+EOF12
+
 echo "== a request that never finishes is reported"
 grep -q "never finishes loading, ignored from now on: http://127.0.0.1:$port/poll" "$work/capture.log" \
   || fail "capture did not log the never-finishing /poll request"
@@ -181,6 +197,7 @@ curl -s --noproxy "" -D "$work/root.headers" -o "$work/root.html" -x "http://127
   -H 'Accept: text/html' "http://127.0.0.1:$port/"
 kill "$inject_pid" 2>/dev/null || true
 grep -q 'CLOCK_MS' "$work/root.html" || fail "serve did not inject the determinism script into the root HTML"
+grep -q '"hello from ws"' "$work/root.html" || fail "serve did not inject the stream replay script into the root HTML"
 grep -qi '^content-security-policy' "$work/root.headers" && fail "serve kept the Content-Security-Policy header on replayed HTML"
 echo "serve: root HTML carries the determinism script and no CSP header"
 
@@ -247,6 +264,22 @@ if e["code"] != 4 or not e["error"]:
     sys.exit(f"unexpected error document: {e}")
 print("missing archive: exit 4 and an error document")
 EOF4
+
+echo "== verify a replica whose WebSocket answers differently"
+cp -R "$work/archive" "$work/ws-archive"
+python3 - "$work/ws-archive/archive.json" <<'EOF13'
+import json, sys
+archive = json.load(open(sys.argv[1]))
+for s in archive["streams"]:
+    for f in s.get("frames", []):
+        if f["data"] == "echo:ping":
+            f["data"] = "echo:tampered"
+json.dump(archive, open(sys.argv[1], "w"))
+EOF13
+if "$wret" verify "$work/ws-archive" --cases 2 "${browser_args[@]}" > "$work/verify-ws.txt"; then
+  fail "verify should fail when the recorded WebSocket reply changes"
+fi
+echo "verify fails when the replayed WebSocket reply differs from the recording"
 
 echo "== verify a broken replica"
 python3 - "$work/archive" <<'EOF'

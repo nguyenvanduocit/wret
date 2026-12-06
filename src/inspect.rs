@@ -142,6 +142,7 @@ mod tests {
             root_url: "https://a.com/".into(),
             clock_ms: None,
             exchanges,
+            streams: Vec::new(),
             report: None,
         };
         dir.save(&archive, &Graph::default())?;

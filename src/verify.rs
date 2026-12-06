@@ -22,7 +22,15 @@ use crate::graph::{Action, Graph, State};
 use crate::probe::{self, Settle};
 
 /// Resource types the replica cannot work without.
-const CRITICAL: &[&str] = &["Document", "Script", "Stylesheet", "Xhr", "Fetch"];
+const CRITICAL: &[&str] = &[
+    "Document",
+    "Script",
+    "Stylesheet",
+    "Xhr",
+    "Fetch",
+    "WebSocket",
+    "EventSource",
+];
 
 #[derive(Debug, Clone, Copy)]
 pub struct Params {
@@ -81,11 +89,12 @@ pub async fn run(archive: &Path, browser: &BrowserOptions, params: Params) -> Re
     // one test case cannot leak state into the next.
     let origins = origins_of(archive.exchanges.iter().map(|e| e.url.as_str()));
     let mut session = Session::launch(browser, archive.clock_ms).await?;
+    let streams = archive.recorded_streams().map(<[_]>::to_vec);
     let never_finished = archive.report.map(|r| r.never_finished).unwrap_or_default();
     // Settle ignores them at once instead of waiting `settle-max` every time.
     session.expect_open(&never_finished);
     let misses = session
-        .replay(dir, archive.exchanges, never_finished)
+        .replay(dir, archive.exchanges, never_finished, streams.as_deref())
         .await?;
     let ctx = Arc::new(Ctx {
         session,

@@ -44,6 +44,7 @@ Functional core (pure, unit-tested) vs imperative shell (browser I/O):
 | `src/export.rs` | core + `write` shell: `wret export` folder (`asset_path` URL → file, `index`, `index_md`, `flows_md`, `auth_md`, `annotate_screens` for `x-wret-screens`, gaps with the flag that fixes each) |
 | `src/inspect.rs` | `wret inspect`: screens, apis, gaps from `export::index`; `read_body` picks the same asset and path as export |
 | `src/sourcemap.rs` | core: a script's or stylesheet's map URL (header, comment, `data:`), unpack `sourcesContent` into files |
+| `src/stream.rs` | core: `Stream` (WebSocket frames, EventSource events), `StreamLog` (recording from `Network` events), `replay_js` (in-page `WebSocket`/`EventSource` stand-ins) |
 | `src/determinism.rs` | core: `page_determinism_js` (fixed seed, pinned clock), `inject_script` and `strip_csp_meta` for `serve` |
 | `src/failure.rs` | `Failure` classes attached as error context; `exit_code` maps them to 3/4/5, anything else 2 |
 | `src/mcp.rs` | `wret mcp`: rmcp stdio server; each tool calls the CLI command's function and returns its `--json` document; errors start with the failure class |
@@ -85,7 +86,16 @@ Decisions to keep:
 - The requests each UI action made are stored beside the edges in `Graph.calls`
   (keyed by from-state and action); the first traversal wins, later repeats of the
   same action are not recorded again.
-- `archive::FORMAT` is 2 and written into `archive.json`; an archive without
+- WebSocket and EventSource streams are recorded from CDP `Network` events
+  (`Fetch` sees no WebSocket frames and an event stream's body never ends, so
+  `record_one` skips it) into `Archive.streams`, and replayed by an in-page script
+  (`stream::replay_js`) that replaces `WebSocket` and `EventSource`: verify adds it
+  with `addScriptToEvaluateOnNewDocument`, `serve` inserts it with the determinism
+  script. In verify an unrecorded URL fails and is reported through the
+  `__wretStreamMiss` binding (a real WebSocket would reach the network); in serve
+  it opens for real and the proxy logs the MISS. Archives before format 3 get no
+  stand-ins (`Archive::recorded_streams` is `None`).
+- `archive::FORMAT` is 3 and written into `archive.json`; an archive without
   `format` loads as 1. New archive fields are `#[serde(default)]`. An archive with
   a newer `format` fails as `Failure::Archive` (exit 4).
 - Source maps are fetched from inside the page so the recording picks them up; a

@@ -16,13 +16,15 @@ use chromiumoxide::cdp::browser_protocol::fetch::{
 };
 use chromiumoxide::cdp::browser_protocol::io;
 use chromiumoxide::cdp::browser_protocol::network::{
-    ClearBrowserCookiesParams, ErrorReason, EventLoadingFailed, EventLoadingFinished,
-    EventRequestWillBeSent, Headers, LoadNetworkResourceOptions, LoadNetworkResourceParams,
-    Request, ResourceType, SetBypassServiceWorkerParams, SetCacheDisabledParams,
-    SetExtraHttpHeadersParams,
+    ClearBrowserCookiesParams, ErrorReason, EventEventSourceMessageReceived, EventLoadingFailed,
+    EventLoadingFinished, EventRequestWillBeSent, EventWebSocketCreated,
+    EventWebSocketFrameReceived, EventWebSocketFrameSent, Headers, LoadNetworkResourceOptions,
+    LoadNetworkResourceParams, Request, ResourceType, SetBypassServiceWorkerParams,
+    SetCacheDisabledParams, SetExtraHttpHeadersParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::AddScriptToEvaluateOnNewDocumentParams;
 use chromiumoxide::cdp::browser_protocol::storage::ClearDataForOriginParams;
+use chromiumoxide::cdp::js_protocol::runtime::{AddBindingParams, EventBindingCalled};
 use chromiumoxide::page::{Page, ScreenshotParams};
 use futures::StreamExt;
 use serde::Serialize;
@@ -35,6 +37,7 @@ use crate::archive::{
 };
 use crate::determinism::page_determinism_js;
 use crate::failure::Failure;
+use crate::stream::{self, MISS_BINDING, OnMiss, Stream, StreamLog};
 
 #[derive(Debug, Clone, Default)]
 pub struct BrowserOptions {
@@ -220,6 +223,7 @@ impl Session {
                     .build(),
             )
             .await?;
+        self.record_streams(&recording).await?;
         let page = self.page.clone();
         let sink = recording.clone();
         // A media-heavy page pauses hundreds of responses at once and a large
@@ -255,16 +259,87 @@ impl Session {
         Ok(recording)
     }
 
+    /// Records WebSocket messages and server-sent events from `Network` events
+    /// (`Fetch` sees neither).
+    async fn record_streams(&mut self, recording: &Recording) -> Result<()> {
+        let mut created = self.page.event_listener::<EventWebSocketCreated>().await?;
+        let mut requests = self.page.event_listener::<EventRequestWillBeSent>().await?;
+        let mut sent = self
+            .page
+            .event_listener::<EventWebSocketFrameSent>()
+            .await?;
+        let mut received = self
+            .page
+            .event_listener::<EventWebSocketFrameReceived>()
+            .await?;
+        let mut events = self
+            .page
+            .event_listener::<EventEventSourceMessageReceived>()
+            .await?;
+        let log = recording.streams.clone();
+        self.tasks.push(tokio::spawn(async move {
+            loop {
+                // `biased`: a connection is opened in the log before its messages
+                // arrive (see `track_inflight`).
+                tokio::select! {
+                    biased;
+                    Some(e) = created.next() => {
+                        if let Ok(mut log) = log.lock() {
+                            log.websocket_opened(e.request_id.inner(), &e.url);
+                        }
+                    }
+                    Some(e) = requests.next() => {
+                        if e.r#type == Some(ResourceType::EventSource)
+                            && let Ok(mut log) = log.lock()
+                        {
+                            log.event_source_opened(e.request_id.inner(), &e.request.url);
+                        }
+                    }
+                    Some(e) = sent.next() => {
+                        if let Ok(mut log) = log.lock() {
+                            let f = &e.response;
+                            log.frame(e.request_id.inner(), *e.timestamp.inner(), true, f.opcode, &f.payload_data);
+                        }
+                    }
+                    Some(e) = received.next() => {
+                        if let Ok(mut log) = log.lock() {
+                            let f = &e.response;
+                            log.frame(e.request_id.inner(), *e.timestamp.inner(), false, f.opcode, &f.payload_data);
+                        }
+                    }
+                    Some(e) = events.next() => {
+                        if let Ok(mut log) = log.lock() {
+                            let event = stream::Event {
+                                event: e.event_name.clone(),
+                                id: e.event_id.clone(),
+                                data: e.data.clone(),
+                            };
+                            log.event(e.request_id.inner(), *e.timestamp.inner(), event);
+                        }
+                    }
+                    else => break,
+                }
+            }
+        }));
+        Ok(())
+    }
+
     /// Answers every request from the archive; nothing reaches the network.
     /// An unrecorded request to a `never_finished` URL (without query) is held
-    /// open, as the live server held it.
+    /// open, as the live server held it. With `streams` (`None`: the archive
+    /// predates stream recording), `WebSocket` and `EventSource` play the
+    /// recording back and a connection to an unrecorded URL is a miss.
     pub async fn replay(
         &mut self,
         dir: ArchiveDir,
         exchanges: Vec<Exchange>,
         never_finished: Vec<String>,
+        streams: Option<&[Stream]>,
     ) -> Result<Misses> {
         let misses = Misses::default();
+        if let Some(streams) = streams {
+            self.replay_streams(streams, misses.clone()).await?;
+        }
         let index = ReplayIndex::new(&exchanges);
         let mut paused = self.page.event_listener::<EventRequestPaused>().await?;
         self.page
@@ -288,6 +363,41 @@ impl Session {
             }
         }));
         Ok(misses)
+    }
+
+    /// Installs the stream replay script in every document; it reports
+    /// connections to unrecorded URLs through a binding.
+    async fn replay_streams(&mut self, streams: &[Stream], misses: Misses) -> Result<()> {
+        let mut called = self.page.event_listener::<EventBindingCalled>().await?;
+        self.page
+            .execute(AddBindingParams::new(MISS_BINDING))
+            .await?;
+        self.page
+            .execute(AddScriptToEvaluateOnNewDocumentParams::new(
+                stream::replay_js(streams, OnMiss::Report),
+            ))
+            .await?;
+        self.tasks.push(tokio::spawn(async move {
+            #[derive(serde::Deserialize)]
+            struct StreamMiss {
+                kind: String,
+                url: String,
+            }
+            while let Some(e) = called.next().await {
+                if e.name != MISS_BINDING {
+                    continue;
+                }
+                match serde_json::from_str::<StreamMiss>(&e.payload) {
+                    Ok(m) => misses.push(Miss {
+                        method: "GET".into(),
+                        url: m.url,
+                        resource_type: m.kind,
+                    }),
+                    Err(err) => eprintln!("stream miss {:?}: {err}", e.payload),
+                }
+            }
+        }));
+        Ok(())
     }
 
     /// Waits until no request has been in flight for `quiet`, or `max` passes.
@@ -540,6 +650,7 @@ pub struct Recording {
     exchanges: Arc<Mutex<Vec<(u64, Exchange)>>>,
     /// Every exchange pushed since the last `take_log`, duplicates included.
     log: Arc<Mutex<Vec<(u64, RequestRef)>>>,
+    streams: Arc<Mutex<StreamLog>>,
 }
 
 impl Recording {
@@ -547,6 +658,13 @@ impl Recording {
         self.exchanges
             .lock()
             .map(|v| v.iter().map(|(_, e)| e.clone()).collect())
+            .unwrap_or_default()
+    }
+    /// WebSocket and EventSource connections recorded so far.
+    pub fn streams(&self) -> Vec<Stream> {
+        self.streams
+            .lock()
+            .map(|log| log.streams())
             .unwrap_or_default()
     }
     /// Origins of everything recorded so far.
@@ -689,6 +807,18 @@ async fn record_one(
     if event.response_error_reason.is_some() || status == 0 || status == 304 {
         return Ok(None); // network failure or cache revalidation: nothing to replay
     }
+    let headers: Vec<(String, String)> = event
+        .response_headers
+        .iter()
+        .flatten()
+        .map(|h| (h.name.clone(), h.value.clone()))
+        .collect();
+    if is_event_stream(&headers) {
+        // The body never ends (reading it would hold the stream until the CDP
+        // timeout); an EventSource's events are recorded as a stream
+        // (`record_streams`). `Fetch` does not label the response `EventSource`.
+        return Ok(None);
+    }
     let body = if (300..400).contains(&status) {
         None // redirects have no readable body
     } else {
@@ -714,14 +844,19 @@ async fn record_one(
         request_body,
         request_headers: request_headers(req),
         status,
-        headers: event
-            .response_headers
-            .iter()
-            .flatten()
-            .map(|h| (h.name.clone(), h.value.clone()))
-            .collect(),
+        headers,
         body,
     }))
+}
+
+/// A `text/event-stream` response: server-sent events, a body that never ends.
+fn is_event_stream(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("content-type")
+            && v.trim_start()
+                .get(..17)
+                .is_some_and(|p| p.eq_ignore_ascii_case("text/event-stream"))
+    })
 }
 
 /// Answers paused requests from the archive.

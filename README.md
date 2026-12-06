@@ -16,8 +16,8 @@ wret drives a real browser (CloakBrowser, a stealth Chromium build from the
 3. **verify**: property-based testing with [proptest](https://proptest-rs.github.io/proptest/).
    It generates random walks through the recorded state graph, replays each
    walk against the archive, and checks that every step lands on the recorded
-   state (same URL, same page content) with every document, script, stylesheet
-   and API call answered. A failure shrinks to the shortest walk that reproduces it.
+   state (same URL, same page content) with every document, script, stylesheet,
+   API call and WebSocket or event stream answered. A failure shrinks to the shortest walk that reproduces it.
 4. **apis**: lists the API endpoints the site called. `--openapi spec.json` also
    writes an OpenAPI 3.1 spec inferred from that traffic: id-like path segments
    become path params, and JSON bodies become merged schemas with one example.
@@ -238,6 +238,15 @@ The profile keeps cookies between runs. Pass the same `--profile-dir` to later r
   requests (video, audio, resumable downloads) are cut out of any recording that
   holds the requested bytes. A reply that cannot be built fails the request
   instead of leaving the page waiting.
+- **WebSockets and server-sent events.** Capture records every WebSocket message
+  (both directions) and every EventSource event from the browser's `Network`
+  events into the archive's `streams`. In verify and `wret serve` the page's
+  `WebSocket` and `EventSource` are replaced, before any page script, by stand-ins
+  that play the recording back: a server message arrives once the page has sent
+  as many messages as it had before that message live, then the connection stays
+  open. The n-th connection a page opens to a URL gets the n-th recording of it.
+  In verify a connection to an unrecorded URL fails and counts as a missing
+  request; in `serve` it goes to the proxy, which logs it as `MISS`.
 - **Verification.** First every recorded transition is walked once (shortest
   path from the start page), then proptest adds random walks. A failure reports
   the walk up to the step that failed.
@@ -249,7 +258,9 @@ The profile keeps cookies between runs. Pass the same `--profile-dir` to later r
 
 - Replay-only: actions that were never explored, or server state that changes
   (a cart after adding an item), work only as far as the recording goes.
-- WebSockets and server-sent event streams are not recorded.
+- WebSocket replay matches the page's messages by count, not content: a server
+  message comes after the page has sent as many messages as it had live, whatever
+  they say. Messages arrive at once, not at their recorded pace.
 - Requests from popups and new tabs are not intercepted, and forms are not filled in.
 - Destructive-looking clicks are skipped unless `--click-everything` is set.
   Capture only sites you are allowed to copy.

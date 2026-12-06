@@ -15,6 +15,7 @@ use url::Url;
 
 use crate::failure::Failure;
 use crate::graph::Graph;
+use crate::stream::Stream;
 
 /// One recorded request/response pair.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -36,7 +37,10 @@ pub struct Exchange {
 }
 
 /// Archive format written by this wret. Archives without a `format` field are format 1.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
+
+/// First format that records WebSocket and EventSource streams.
+const STREAMS_FORMAT: u32 = 3;
 
 fn format_1() -> u32 {
     1
@@ -54,8 +58,20 @@ pub struct Archive {
     #[serde(default)]
     pub clock_ms: Option<i64>,
     pub exchanges: Vec<Exchange>,
+    /// WebSocket and EventSource connections, in opening order.
+    #[serde(default)]
+    pub streams: Vec<Stream>,
     #[serde(default)]
     pub report: Option<CaptureReport>,
+}
+
+impl Archive {
+    /// The recorded streams, or `None` when the archive predates stream
+    /// recording: replay then leaves the page's `WebSocket` and `EventSource` alone
+    /// instead of reporting every connection as missing.
+    pub fn recorded_streams(&self) -> Option<&[Stream]> {
+        (self.format >= STREAMS_FORMAT).then_some(self.streams.as_slice())
+    }
 }
 
 /// Identifies one recorded exchange without carrying its bodies.
@@ -512,7 +528,7 @@ mod tests {
         std::fs::create_dir_all(&tmp)?;
         std::fs::write(
             tmp.join("archive.json"),
-            r#"{"format":3,"root_url":"https://a/","exchanges":[]}"#,
+            r#"{"format":4,"root_url":"https://a/","exchanges":[]}"#,
         )?;
         std::fs::write(tmp.join("graph.json"), r#"{"states":[],"edges":[]}"#)?;
         let err = ArchiveDir::open(&tmp)?.load().err();
@@ -521,7 +537,7 @@ mod tests {
             "{:#}",
             err.ok_or_else(|| anyhow::anyhow!("load succeeded"))?
         );
-        assert!(msg.contains("format 3"), "{msg}");
+        assert!(msg.contains("format 4"), "{msg}");
         Ok(())
     }
 
