@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::dom_storage::{self, StorageId};
 use chromiumoxide::cdp::browser_protocol::fetch::{
     self, ContinueRequestParams, EventRequestPaused, FailRequestParams, FulfillRequestParams,
     GetResponseBodyParams, HeaderEntry, RequestPattern, RequestStage,
@@ -375,6 +376,10 @@ impl Session {
 
     /// Deletes cookies and all storage (localStorage, IndexedDB, cache, ...) for
     /// the given origins, so the next page load starts from a clean slate.
+    /// sessionStorage belongs to the tab, not the origin, so `clearDataForOrigin`
+    /// leaves it; it is cleared per origin with `DOMStorage.clear`, which answers
+    /// "Frame not found" when no frame of that origin is loaded (nothing to clear
+    /// in the pages the tab shows).
     pub async fn clear_site_data(&self, origins: &[String]) -> Result<()> {
         if origins.is_empty() {
             return Ok(());
@@ -386,6 +391,15 @@ impl Session {
             self.page
                 .execute(ClearDataForOriginParams::new(origin.clone(), "all"))
                 .await?;
+            let session_storage = StorageId {
+                security_origin: Some(origin.clone()),
+                storage_key: None,
+                is_local_storage: false,
+            };
+            let _ = self
+                .page
+                .execute(dom_storage::ClearParams::new(session_storage))
+                .await;
         }
         Ok(())
     }

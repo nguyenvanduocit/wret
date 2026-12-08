@@ -123,6 +123,9 @@ struct CaptureArgs {
     /// Archive directory to write
     #[arg(short, long, default_value = "archive")]
     output: PathBuf,
+    /// Also write the plain-file export folder here once the archive is saved (same as `wret export`)
+    #[arg(long, value_name = "DIR")]
+    export: Option<PathBuf>,
     /// Only explore pages whose URL matches one of these regexes
     #[arg(short = 'n', long = "include")]
     include: Vec<String>,
@@ -414,8 +417,26 @@ async fn capture(args: CaptureArgs, json: bool) -> Result<ExitCode> {
         &|_, _| {},
     )
     .await?;
+    let exported = match &args.export {
+        Some(out) => Some(export::write(
+            &ArchiveDir::open(&args.output)?,
+            out,
+            &export::ExportOptions::default(),
+        )?),
+        None => None,
+    };
     if json {
-        emit(&s)?;
+        #[derive(Serialize)]
+        struct Captured<'a> {
+            #[serde(flatten)]
+            summary: &'a capture::Summary,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            export: Option<&'a std::path::Path>,
+        }
+        emit(&Captured {
+            summary: &s,
+            export: args.export.as_deref(),
+        })?;
         return Ok(ExitCode::SUCCESS);
     }
     println!(
@@ -425,6 +446,16 @@ async fn capture(args: CaptureArgs, json: bool) -> Result<ExitCode> {
         s.exchanges,
         args.output.display()
     );
+    if let (Some(index), Some(out)) = (&exported, &args.export) {
+        println!(
+            "exported {} screens, {} API operations, {} assets, {} gaps to {}",
+            index.screens.len(),
+            index.apis.len(),
+            index.assets.len(),
+            index.gaps.len(),
+            out.display()
+        );
+    }
     if s.report.hit_state_limit {
         println!(
             "stopped at --max-states {}; more states exist",

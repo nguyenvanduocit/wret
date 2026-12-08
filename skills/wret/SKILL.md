@@ -64,6 +64,8 @@ wret capture <URL> -o <archive> --json
 Prints a summary: `states`, `edges`, `exchanges`, and `report` (what capture
 could not do). Exploration stays on the start URL's origin. Keep `--max-states`
 (default 50) small for a first look on a big site, then raise it.
+`--export <DIR>` also writes the export folder (step 4) once the archive is
+saved; the summary then carries `"export": "<DIR>"`.
 
 ### 2. Read the gaps, recapture to close them
 
