@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+Added:
+
+* `wret capture --export <DIR>`: also writes the plain-file export folder once the archive is saved
+
+Fixed:
+
+* a navigation clears the recorded origins' sessionStorage too: a site that remembers a dismissed banner there no longer leaves every later state unreachable
+
 ## [v0.6.0] - 2026-12-05 — wret
 
 The project becomes wret, a Website Reverse Engineering Toolkit written in Rust.

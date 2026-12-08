@@ -40,6 +40,8 @@ Errors from any command with `--json`:
 
 ### capture: `Summary`
 
+With `--export <DIR>` the document also has `"export": "<DIR>"`.
+
 ```json
 {
   "states": 6,

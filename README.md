@@ -46,6 +46,7 @@ detection need CloakBrowser.
 ```
 # Explore and record (headless; add --headed to watch)
 wret capture https://app.example.com/ -o archive
+wret capture https://app.example.com/ -o archive --export site   # also write the plain-file folder
 
 # What did the site call?
 wret apis archive
@@ -211,7 +212,7 @@ The profile keeps cookies between runs. Pass the same `--profile-dir` to later r
   scroll are recorded. If the start page redirects to another origin
   (`www.` → apex), exploration follows it.
 - **Clean state.** Every navigation opens the URL as a fresh tab would: cookies
-  and storage (localStorage, IndexedDB, ...) are cleared first, in capture and in
+  and storage (localStorage, sessionStorage, IndexedDB, ...) are cleared first, in capture and in
   verify, so one walk cannot leak state into the next. With `--profile-dir` capture
   keeps the profile (your login) untouched.
 - **Settling.** After an action the page counts as settled once the network is
