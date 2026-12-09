@@ -179,6 +179,7 @@ pub async fn run(
         root_url: root.to_string(),
         clock_ms: Some(clock_ms),
         exchanges: relabel_maps(recording.snapshot(), &fetched),
+        streams: recording.streams(),
         report: Some(report.clone()),
     };
     dir.save(&archive, &graph)?;
@@ -352,6 +353,7 @@ impl Explorer<'_> {
             root_url: self.root_url.clone(),
             clock_ms: Some(self.clock_ms),
             exchanges: self.recording.snapshot(),
+            streams: self.recording.streams(),
             report: Some(report),
         };
         self.dir.save(&archive, &self.graph)

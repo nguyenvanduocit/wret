@@ -1220,6 +1220,7 @@ mod tests {
             root_url: "https://a.com/".into(),
             clock_ms: None,
             exchanges: exchanges.clone(),
+            streams: Vec::new(),
             report: Some(CaptureReport {
                 skipped_dangerous: 2,
                 ..CaptureReport::default()
@@ -1336,6 +1337,7 @@ mod tests {
             root_url: "https://a.com/".into(),
             clock_ms: None,
             exchanges: vec![],
+            streams: Vec::new(),
             report: Some(CaptureReport {
                 never_finished: vec!["https://a.com/poll".into(), "https://a.com/sse".into()],
                 ..CaptureReport::default()
@@ -1366,6 +1368,7 @@ mod tests {
             root_url: "https://a.com/".into(),
             clock_ms: None,
             exchanges: vec![ex("GET", "https://a.com/slow?n=1", "Fetch", "s")],
+            streams: Vec::new(),
             report: Some(CaptureReport {
                 never_finished: vec!["https://a.com/poll".into(), "https://a.com/slow".into()],
                 ..CaptureReport::default()

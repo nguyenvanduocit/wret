@@ -96,6 +96,9 @@ An action is `{"kind": "click", "selector", "label"}` or `{"kind": "navigate", "
 open because the live site never answered them during capture (`never_finished`);
 they are expected and never fail verify. The text output prints each as
 `held open (never finished during capture): METHOD URL`.
+A WebSocket or EventSource connection to a URL that was not recorded is a miss
+with `resource_type` `WebSocket` or `EventSource`; like a missing document,
+script, stylesheet, XHR or fetch it fails verify.
 `body_differs` counts requests answered with the first recording because only
 their request body differed (timestamps, nonces).
 
@@ -104,7 +107,7 @@ their request body differed (timestamps, nonces).
 ```json
 {
   "root_url": "http://127.0.0.1:18450/",
-  "format": 2,
+  "format": 3,
   "screens": [
     {"id": 3, "dir": "3-second", "url": "http://127.0.0.1:18450/page2.html", "title": "Second", "has_screenshot": true}
   ],
@@ -192,6 +195,28 @@ MCP runs one proxy at a time.
 `request.json`: `{method, url, headers: [[name, value], ...], body, body_bytes}`.
 `response.json`: `{status, headers: [[name, value], ...], body, body_bytes}`.
 A JSON body is parsed; a body cut to `--max-example-bytes` is text.
+
+### archive.json `streams`
+
+WebSocket and EventSource connections, in the order the pages opened them (equal
+recordings once). The export does not copy them; read them from the archive.
+
+```json
+"streams": [
+  {"kind": "WebSocket", "url": "ws://127.0.0.1:18450/ws", "frames": [
+    {"sent": false, "data": "hello from ws"},
+    {"sent": true, "data": "ping"},
+    {"sent": false, "data": "echo:ping"}
+  ]},
+  {"kind": "EventSource", "url": "http://127.0.0.1:18450/events", "events": [
+    {"event": "message", "id": "", "data": "first event"},
+    {"event": "update", "id": "2", "data": "second event"}
+  ]}
+]
+```
+
+`sent` is true for messages the page sent. A binary frame has `"binary": true` and
+base64 `data`.
 
 ## Recipes
 

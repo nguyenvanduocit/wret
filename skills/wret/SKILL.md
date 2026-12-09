@@ -112,7 +112,10 @@ The report has `edges_covered`/`edges_total`, `states_covered`/`states_total`,
 `failure` (`null` on PASS, else `{actions, reason}`: the minimal failing walk),
 `minor_misses` (images, fonts, media not in the archive) and `held_open` (long-poll
 requests the live site never answered during capture, gap `never_finished`; replay
-holds them open the same way, which is expected and never fails verify). On FAIL,
+holds them open the same way, which is expected and never fails verify).
+WebSocket messages and server-sent events are recorded in `archive.json` `streams`
+and played back in verify and `serve`; a connection to an unrecorded stream URL
+fails verify like a missing XHR. On FAIL,
 recapture with the flag the reason points to (a slow resource → `--settle-max-ms`)
 and verify again. Stop after two attempts that fail the same way and tell the user why.
 

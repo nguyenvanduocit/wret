@@ -22,6 +22,7 @@ mod openapi;
 mod probe;
 mod serve;
 mod sourcemap;
+mod stream;
 mod verify;
 
 use std::net::IpAddr;
@@ -485,12 +486,13 @@ async fn browse(archive: &std::path::Path, opts: &BrowserOptions, json: bool) ->
         ..opts.clone()
     };
     let mut session = Session::launch(&opts, recorded.clock_ms).await?;
+    let streams = recorded.recorded_streams().map(<[_]>::to_vec);
     let never_finished = recorded
         .report
         .map(|r| r.never_finished)
         .unwrap_or_default();
     let misses = session
-        .replay(dir, recorded.exchanges, never_finished)
+        .replay(dir, recorded.exchanges, never_finished, streams.as_deref())
         .await?;
     session.goto(&recorded.root_url).await?;
     let replaying = format!(

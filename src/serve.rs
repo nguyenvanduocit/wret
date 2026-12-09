@@ -40,10 +40,11 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 use url::Url;
 
 use crate::archive::{
-    ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, parse_range, range_reply,
+    Archive, ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, parse_range, range_reply,
     request_variant, sha256_hex,
 };
 use crate::determinism::{inject_script, page_determinism_js, strip_csp_meta};
+use crate::stream::{OnMiss, replay_js};
 
 /// The recorded exchanges with their lookup table.
 #[derive(Debug)]
@@ -311,8 +312,9 @@ impl Certs {
 struct Proxy {
     /// Stdout is taken (`--json` document, MCP transport): request logs go to stderr.
     logs_to_stderr: bool,
-    /// The capture's clock, for the determinism script injected into HTML.
-    clock_ms: Option<i64>,
+    /// Injected into replayed HTML: the determinism script and, for archives
+    /// that record streams, the stream replay script.
+    page_script: String,
     dir: ArchiveDir,
     replica: Replica,
     certs: Certs,
@@ -391,7 +393,7 @@ pub async fn start(archive: &Path, addr: SocketAddr, logs_to_stderr: bool) -> Re
     let exchanges = recorded.exchanges.len();
     let proxy = Arc::new(Proxy {
         logs_to_stderr,
-        clock_ms: recorded.clock_ms,
+        page_script: page_script(&recorded),
         dir,
         replica: Replica::new(recorded.exchanges),
         certs: Certs::new(ca)?,
@@ -593,12 +595,23 @@ async fn answer(
                 None => Vec::new(),
             };
             let (headers, bytes) = if is_html(&headers) {
-                replayed_html(headers, &bytes, &page_determinism_js(proxy.clock_ms))
+                replayed_html(headers, &bytes, &proxy.page_script)
             } else {
                 (headers, bytes)
             };
             build_response(StatusCode::from_u16(status)?, &headers, bytes, url)
         }
+    }
+}
+
+/// What a replay browser runs before page scripts: the determinism script (with
+/// the capture's clock) and the stream replay script. A connection to an
+/// unrecorded stream URL opens for real, so it reaches the proxy and is logged as MISS.
+fn page_script(archive: &Archive) -> String {
+    let determinism = page_determinism_js(archive.clock_ms);
+    match archive.recorded_streams() {
+        Some(streams) => format!("{determinism};{}", replay_js(streams, OnMiss::Native)),
+        None => determinism,
     }
 }
 
