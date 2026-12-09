@@ -1,0 +1,19 @@
+<!doctype html><title>Search</title><h1>Search</h1>
+<form action="/search.html" method="get"><input name="q" type="search" placeholder="Search"><button>Find</button></form>
+<p id="results">Type a query</p>
+<input id="filter" placeholder="Filter by tag">
+<p id="filtered"></p>
+<script>
+  // Results exist only for a non-empty query: reachable by filling the form.
+  const q = new URLSearchParams(location.search).get("q");
+  if (q) fetch("/results.json").then(r => r.json()).then(d => {
+    document.getElementById("results").textContent = d.text + " for " + q;
+  });
+  // A lone field (no form) that acts on Enter.
+  document.getElementById("filter").addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || !e.target.value) return;
+    fetch("/filtered.json").then(r => r.json()).then(d => {
+      document.getElementById("filtered").textContent = d.text + ": " + e.target.value;
+    });
+  });
+</script>

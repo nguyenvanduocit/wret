@@ -114,6 +114,27 @@ if not has("/more.json", lambda c: True):
 print("calls carry the requests each action triggered")
 EOF
 
+echo "== forms filled"
+python3 - "$work/archive" <<'EOF12'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+graph = json.load(open(root / "graph.json"))
+fills = [e for e in graph["edges"] if e["action"]["kind"] == "fill"]
+form = [e for e in fills if any(f["name"] == "q" and f["value"] == "test" for f in e["action"]["fields"])]
+lone = [e for e in fills if any(f["name"] == "filter" for f in e["action"]["fields"])]
+if not form or not lone:
+    sys.exit(f"want fill edges for the search form and the lone filter field, got {fills}")
+texts = [(root / "bodies" / s["text"]).read_text() for s in graph["states"] if s.get("text")]
+for want in ("3 search results for test", "tag filter applied: test"):
+    if not any(want in t for t in texts):
+        sys.exit(f"no state shows {want!r}")
+urls = {x["url"].split("/", 3)[3] for x in json.load(open(root / "archive.json"))["exchanges"]}
+for need in ("search.html?q=test", "results.json", "filtered.json"):
+    if need not in urls:
+        sys.exit(f"missing from archive: {need}")
+print(f"{len(fills)} fill edges; the search form and the Enter-submitted filter reached their results")
+EOF12
+
 echo "== state snapshots"
 python3 - "$work/archive" <<'EOF2'
 import json, pathlib, sys

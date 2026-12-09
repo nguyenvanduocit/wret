@@ -14,6 +14,7 @@ mod capture;
 mod determinism;
 mod export;
 mod failure;
+mod fill;
 mod filter;
 mod graph;
 mod inspect;
@@ -148,9 +149,12 @@ struct CaptureArgs {
     /// Milliseconds to wait between actions
     #[arg(long, default_value_t = millis(capture::Limits::default().delay))]
     delay: u64,
-    /// Also click elements labelled delete/logout/pay/submit/... (off by default: they change server data)
+    /// Also click elements labelled delete/logout/pay/submit/... and submit POST forms (off by default: they change server data)
     #[arg(long)]
     click_everything: bool,
+    /// Type VALUE into form fields whose name (or id) is NAME, instead of the sample value for its type
+    #[arg(long, value_name = "NAME=VALUE", value_parser = fill::parse_override)]
+    fill: Vec<(String, String)>,
     /// Do not save a screenshot of each state
     #[arg(long)]
     no_screenshots: bool,
@@ -402,6 +406,7 @@ async fn capture(args: CaptureArgs, json: bool) -> Result<ExitCode> {
         delay: Duration::from_millis(args.delay),
         settle: args.settle.settle(),
         click_everything: args.click_everything,
+        fill: args.fill,
         screenshots: !args.no_screenshots,
         sourcemaps: match (args.no_sourcemaps, args.sourcemaps_all) {
             (true, _) => capture::SourceMaps::Off,
@@ -465,7 +470,7 @@ async fn capture(args: CaptureArgs, json: bool) -> Result<ExitCode> {
     }
     if s.report.skipped_dangerous > 0 {
         println!(
-            "skipped {} clicks on data-changing labels (use --click-everything to include)",
+            "skipped {} clicks on data-changing labels or POST forms (use --click-everything to include)",
             s.report.skipped_dangerous
         );
     }

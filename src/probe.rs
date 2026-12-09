@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use serde::Deserialize;
 
 use crate::browser::Session;
+use crate::fill::Form;
 use crate::graph::{Action, fingerprint};
 
 /// How long to wait for the page to go quiet after each action.
@@ -71,9 +72,8 @@ const OBSERVE_JS: &str = r#"({
   dom: document.documentElement.outerHTML
 })"#;
 
-/// Visible interactive elements with a CSS path to click them by. Links that
-/// leave the current document are `navigate` candidates and carry their target.
-const CANDIDATES_JS: &str = r#"(() => {
+/// `path(el)`: a CSS path that finds `el`; `visible(el)`: it takes up space on screen.
+const DOM_HELPERS_JS: &str = r#"
   const unique = (s) => document.querySelectorAll(s).length === 1;
   const path = (el) => {
     const parts = [];
@@ -89,13 +89,18 @@ const CANDIDATES_JS: &str = r#"(() => {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
   };
+  const text = (s) => (s || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+"#;
+
+/// Visible interactive elements with a CSS path to click them by. Links that
+/// leave the current document are `navigate` candidates and carry their target.
+const CANDIDATES_JS: &str = r#"
   const here = location.href.split('#')[0];
   const out = [];
   const q = 'a[href], button, summary, [role=button], [role=tab], [role=menuitem], [role=link], input[type=button], input[type=submit], [onclick]';
   for (const el of document.querySelectorAll(q)) {
     if (!visible(el) || el.disabled) continue;
-    const label = (el.innerText || el.value || el.getAttribute('aria-label') || el.title || '')
-      .trim().replace(/\s+/g, ' ').slice(0, 80);
+    const label = text(el.innerText || el.value || el.getAttribute('aria-label') || el.title);
     const href = el.tagName === 'A' ? el.href : '';
     const target = href.split('#')[0];
     const leaves = /^https?:/.test(href) && !(target === here && href.includes('#'));
@@ -104,7 +109,71 @@ const CANDIDATES_JS: &str = r#"(() => {
       : { kind: 'click', url: '', selector: path(el), label });
   }
   return out;
-})()"#;
+"#;
+
+/// Forms with their visible, editable fields, plus each such field that sits
+/// outside any form (a live search box, a filter) as a form of its own.
+const FORMS_JS: &str = r#"
+  const skip = ['hidden', 'submit', 'button', 'reset', 'image', 'file', 'checkbox', 'radio'];
+  const editable = (el) => visible(el) && !el.disabled && !el.readOnly
+    && (el.tagName !== 'INPUT' || !skip.includes(el.type));
+  const name = (el) => text(el.getAttribute('aria-label') || el.placeholder || el.name || el.id);
+  const input = (el) => ({
+    selector: path(el),
+    name: el.name || el.id || '',
+    kind: el.tagName === 'SELECT' ? 'select' : el.tagName === 'TEXTAREA' ? 'textarea' : el.type,
+    options: el.tagName === 'SELECT' ? [...el.options].filter(o => !o.disabled).map(o => o.value) : [],
+    current: el.value || '',
+    min: el.getAttribute('min') || '',
+  });
+  const out = [];
+  for (const form of document.forms) {
+    const inputs = [...form.elements].filter(e => /^(INPUT|TEXTAREA|SELECT)$/.test(e.tagName) && editable(e));
+    if (!inputs.length) continue;
+    const submit = form.querySelector('button:not([type=button]):not([type=reset]), input[type=submit]');
+    const label = text((submit && (submit.innerText || submit.value)) || form.getAttribute('aria-label')
+      || form.name || form.id || name(inputs[0]));
+    out.push({ selector: path(form), label, method: form.method, inputs: inputs.map(input) });
+  }
+  for (const el of document.querySelectorAll('input, textarea, select')) {
+    if (el.form || !editable(el)) continue;
+    out.push({ selector: path(el), label: name(el), method: 'get', inputs: [input(el)] });
+  }
+  return out;
+"#;
+
+/// Sets each field the way typing would (the native value setter, so React and
+/// Vue see the change, then `input` and `change` events), then submits: a form
+/// through `requestSubmit()` (its submit handlers and validation run), a lone
+/// field with an Enter key press. Returns an error text, empty on success.
+const FILL_JS: &str = r#"
+  const root = document.querySelector(ROOT);
+  if (!root) return 'element ' + ROOT + ' not found';
+  for (const f of FIELDS) {
+    const el = document.querySelector(f.selector);
+    if (!el) return 'field ' + f.selector + ' not found';
+    el.focus();
+    const proto = el.tagName === 'SELECT' ? HTMLSelectElement.prototype
+      : el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, f.value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  if (root.tagName === 'FORM') {
+    if (!root.checkValidity()) return 'form ' + ROOT + ' does not validate';
+    root.requestSubmit();
+  } else {
+    for (const type of ['keydown', 'keypress', 'keyup']) {
+      root.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+    }
+  }
+  return '';
+"#;
+
+/// Wraps a script body that uses [`DOM_HELPERS_JS`] into an expression.
+fn with_helpers(body: &str) -> String {
+    format!("(() => {{{DOM_HELPERS_JS}{body}}})()")
+}
 
 pub async fn observe(session: &Session) -> Result<Observation> {
     let mut obs: Observation = session.eval(OBSERVE_JS).await?;
@@ -113,7 +182,11 @@ pub async fn observe(session: &Session) -> Result<Observation> {
 }
 
 pub async fn candidates(session: &Session) -> Result<Vec<Candidate>> {
-    session.eval(CANDIDATES_JS).await
+    session.eval(&with_helpers(CANDIDATES_JS)).await
+}
+
+pub async fn forms(session: &Session) -> Result<Vec<Form>> {
+    session.eval(&with_helpers(FORMS_JS)).await
 }
 
 /// Performs one action and waits for the page to settle. A `Navigate` stands
@@ -153,6 +226,19 @@ pub async fn perform_collecting(
             let clicked: bool = session.eval(&js).await?;
             if !clicked {
                 bail!("element {selector:?} not found");
+            }
+        }
+        Action::Fill {
+            selector, fields, ..
+        } => {
+            let js = format!(
+                "(() => {{ const ROOT = {}; const FIELDS = {};{FILL_JS}}})()",
+                serde_json::to_string(selector)?,
+                serde_json::to_string(fields)?
+            );
+            let error: String = session.eval(&js).await?;
+            if !error.is_empty() {
+                bail!("{error}");
             }
         }
     }

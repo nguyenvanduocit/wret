@@ -15,6 +15,21 @@ pub enum Action {
     Navigate { url: String },
     /// Click the element found by `selector` (`label` is its visible text, for humans).
     Click { selector: String, label: String },
+    /// Set each field's value, then submit: `requestSubmit()` when `selector`
+    /// is a `<form>`, an Enter key press when it is a lone field.
+    Fill {
+        selector: String,
+        label: String,
+        fields: Vec<Field>,
+    },
+}
+
+/// One field a `Fill` action types into (`name` is for humans and `--fill`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Field {
+    pub selector: String,
+    pub name: String,
+    pub value: String,
 }
 
 /// One observed UI state: a URL plus what the page showed.

@@ -33,7 +33,7 @@ Do not try to build or download anything yourself.
   `serve_stop`. They return the same JSON as `--json`; an error's text starts with
   its class (`BrowserLaunch`, `Archive`, `RootUnreachable`, `Error`).
   MCP `capture` takes only `url`, `out`, `max_states`, `depth`, `click_everything`,
-  `profile_dir`; MCP `capture`/`verify` always use CloakBrowser. For any other
+  `fill` (`{"NAME": "VALUE"}`), `profile_dir`; MCP `capture`/`verify` always use CloakBrowser. For any other
   flag (`--settle-max-ms`, `--include`, `--no-default-excludes`, `--sourcemaps-all`,
   `--browser`, `--headed`, ...) use the CLI.
 
@@ -67,6 +67,9 @@ could not do). Exploration stays on the start URL's origin. Keep `--max-states`
 `--export <DIR>` also writes the export folder (step 4) once the archive is
 saved; the summary then carries `"export": "<DIR>"`.
 
+Forms are filled with sample values (`test` in text fields); when a search or
+filter needs a meaningful value, pass it by field name: `--fill q=shoes`.
+
 ### 2. Read the gaps, recapture to close them
 
 ```
@@ -89,8 +92,8 @@ flag the fix names:
 | `never_finished` | `expected: replay holds it open like the live site` |
 
 Judgement calls:
-- `--click-everything` clicks delete/logout/pay/submit labels and changes server
-  data. Ask the user before using it on a real account.
+- `--click-everything` clicks delete/logout/pay/submit labels, submits POST forms,
+  and changes server data. Ask the user before using it on a real account.
 - `excluded` login/signup pages, or a site that shows a login wall: ask the user
   to log in. They run `wret capture <URL> --headed --profile-dir <profile>` in
   their own terminal, log in in the browser window, and press Enter in that
