@@ -2,7 +2,9 @@
 //! launching, recording traffic, replaying traffic, waiting for the page to settle.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,20 +19,26 @@ use chromiumoxide::cdp::browser_protocol::fetch::{
 };
 use chromiumoxide::cdp::browser_protocol::io;
 use chromiumoxide::cdp::browser_protocol::network::{
-    ClearBrowserCookiesParams, ErrorReason, EventEventSourceMessageReceived, EventLoadingFailed,
-    EventLoadingFinished, EventRequestWillBeSent, EventWebSocketCreated,
+    self, ClearBrowserCookiesParams, ErrorReason, EventEventSourceMessageReceived,
+    EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, EventWebSocketCreated,
     EventWebSocketFrameReceived, EventWebSocketFrameSent, Headers, LoadNetworkResourceOptions,
     LoadNetworkResourceParams, Request, ResourceType, SetBypassServiceWorkerParams,
     SetCacheDisabledParams, SetExtraHttpHeadersParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::AddScriptToEvaluateOnNewDocumentParams;
 use chromiumoxide::cdp::browser_protocol::storage::ClearDataForOriginParams;
-use chromiumoxide::cdp::js_protocol::runtime::{AddBindingParams, EventBindingCalled};
+use chromiumoxide::cdp::browser_protocol::target::{
+    DetachFromTargetParams, EventAttachedToTarget, SetAutoAttachParams,
+};
+use chromiumoxide::cdp::js_protocol::runtime::{
+    AddBindingParams, EventBindingCalled, RunIfWaitingForDebuggerParams,
+};
 use chromiumoxide::page::{Page, ScreenshotParams};
 use futures::StreamExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::task::JoinHandle;
+use tokio::sync::{RwLock, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::archive::{
     ArchiveDir, Exchange, Match, ReplayIndex, RequestKey, RequestRef, origins_of, parse_range,
@@ -54,13 +62,22 @@ pub struct BrowserOptions {
     pub no_sandbox: bool,
 }
 
-/// A running browser with one tab.
+/// A running browser with one tab, plus the popups and new tabs its pages open.
 pub struct Session {
-    browser: Browser,
+    /// Shared with the task that adopts opened pages; locked for writing only
+    /// to close the browser or to wait for it to exit.
+    browser: Arc<RwLock<Browser>>,
     handler: JoinHandle<()>,
     tasks: Vec<JoinHandle<()>>,
+    /// Adopts the pages the site opens (see [`Opened`]).
+    opener: JoinHandle<()>,
     temp_profile: Option<PathBuf>,
     pub page: Arc<Page>,
+    /// How requests are intercepted, set by `record` or `replay`; opened pages
+    /// are intercepted the same way.
+    interception: Arc<Mutex<Option<Interception>>>,
+    /// Popups and new tabs opened so far; `goto` closes them.
+    opened: Arc<Mutex<Vec<Page>>>,
     /// Requests in flight, by CDP request id.
     inflight: Arc<Mutex<HashMap<String, Inflight>>>,
     /// URLs of requests that may stay open by design (long-poll, media streams)
@@ -124,139 +141,71 @@ impl Session {
             .context("launch browser (install CloakBrowser with `npx cloakbrowser install` or pass --browser)")?;
         let handler = tokio::spawn(async move { while handler.next().await.is_some() {} });
 
-        let page = Arc::new(browser.new_page("about:blank").await?);
-        // Service workers fetch outside the page's interception; bypass them so
-        // every request is seen by record and replay.
-        page.execute(SetBypassServiceWorkerParams::new(true))
-            .await?;
-        // A cached resource comes back as a bodiless 304, which cannot be replayed.
-        page.execute(SetCacheDisabledParams::new(true)).await?;
-        page.execute(AddScriptToEvaluateOnNewDocumentParams::new(
-            page_determinism_js(clock_ms),
-        ))
-        .await?;
-        if !opts.headers.is_empty() {
-            let map: serde_json::Map<String, serde_json::Value> = opts
-                .headers
-                .iter()
-                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-                .collect();
-            page.execute(SetExtraHttpHeadersParams::new(Headers::new(map)))
-                .await?;
-        }
-
-        let mut session = Self {
-            browser,
-            handler,
-            tasks: Vec::new(),
-            temp_profile,
-            page,
-            inflight: Arc::default(),
-            persistent: Mutex::default(),
-            failed: Arc::default(),
+        let setup = PageSetup {
+            determinism_js: page_determinism_js(clock_ms),
+            headers: opts.headers.clone(),
         };
-        session.track_inflight().await?;
-        Ok(session)
-    }
-
-    async fn track_inflight(&mut self) -> Result<()> {
-        let mut sent = self.page.event_listener::<EventRequestWillBeSent>().await?;
-        let mut done = self.page.event_listener::<EventLoadingFinished>().await?;
-        let mut failed = self.page.event_listener::<EventLoadingFailed>().await?;
-        let inflight = self.inflight.clone();
-        let failed_urls = self.failed.clone();
-        self.tasks.push(tokio::spawn(async move {
-            loop {
-                // `biased`: the three listeners are separate channels. Events are
-                // queued in protocol order, so draining `sent` first guarantees a
-                // request is added before its finish removes it; a random pick
-                // could remove first and leave the request "in flight" forever.
-                let (id, started) = tokio::select! {
-                    biased;
-                    Some(e) = sent.next() => {
-                        // Streams never finish loading; they are not part of "settled".
-                        let streaming = matches!(e.r#type, Some(ResourceType::EventSource | ResourceType::WebSocket));
-                        let finite = matches!(e.r#type, Some(ResourceType::Document | ResourceType::Script | ResourceType::Stylesheet | ResourceType::Image | ResourceType::Font));
-                        let request = Inflight { url: strip_query(&e.request.url), may_stay_open: !finite };
-                        (e.request_id.inner().clone(), (!streaming).then_some(request))
-                    }
-                    Some(e) = done.next() => (e.request_id.inner().clone(), None),
-                    Some(e) = failed.next() => {
-                        let id = e.request_id.inner().clone();
-                        let url = inflight
-                            .lock()
-                            .ok()
-                            .and_then(|m| m.get(&id).map(|r| r.url.clone()));
-                        // ERR_ABORTED (a navigation cutting off requests) is not a failure.
-                        if e.canceled != Some(true)
-                            && let (Some(url), Ok(mut list)) = (url, failed_urls.lock())
-                        {
-                            list.push(url);
-                        }
-                        (id, None)
-                    }
-                    else => break,
-                };
-                if let Ok(mut map) = inflight.lock() {
-                    match started {
-                        Some(request) => map.insert(id, request),
-                        None => map.remove(&id),
-                    };
-                }
-            }
-        }));
-        Ok(())
-    }
-
-    /// Records every response the page receives into `dir`.
-    pub async fn record(&mut self, dir: ArchiveDir) -> Result<Recording> {
-        let recording = Recording::default();
-        let mut paused = self.page.event_listener::<EventRequestPaused>().await?;
-        self.page
+        let page = Arc::new(browser.new_page("about:blank").await?);
+        setup.apply(&page).await?;
+        let inflight: Arc<Mutex<HashMap<String, Inflight>>> = Arc::default();
+        let failed: Arc<Mutex<Vec<String>>> = Arc::default();
+        let tracking = track_inflight(&page, inflight.clone(), failed.clone()).await?;
+        // Popups and new tabs are targets of their own, outside the page's
+        // request interception. Auto-attaching at browser level pauses each new
+        // target before it loads anything; `Opened` sets it up like the page,
+        // then lets it run.
+        let attached = browser.event_listener::<EventAttachedToTarget>().await?;
+        browser
             .execute(
-                fetch::EnableParams::builder()
-                    .pattern(
-                        RequestPattern::builder()
-                            .url_pattern("*")
-                            .request_stage(RequestStage::Response)
-                            .build(),
-                    )
-                    .build(),
+                SetAutoAttachParams::builder()
+                    .auto_attach(true)
+                    .wait_for_debugger_on_start(true)
+                    .flatten(true)
+                    .build()
+                    .map_err(|e| anyhow!("setAutoAttach params: {e}"))?,
             )
             .await?;
-        self.record_streams(&recording).await?;
-        let page = self.page.clone();
-        let sink = recording.clone();
-        // A media-heavy page pauses hundreds of responses at once and a large
-        // video body can take longer than the CDP timeout, so each response is
-        // handled on its own (a slow one blocks no other). The sequence number
-        // keeps the recording in the browser's event order, which decides which
-        // response replay serves first.
-        let slots = Arc::new(tokio::sync::Semaphore::new(RECORD_CONCURRENCY));
-        self.tasks.push(tokio::spawn(async move {
-            let mut seq = 0u64;
-            while let Some(event) = paused.next().await {
-                seq += 1;
-                let Ok(slot) = slots.clone().acquire_owned().await else {
-                    break;
-                };
-                let (page, dir, sink) = (page.clone(), dir.clone(), sink.clone());
-                tokio::spawn(async move {
-                    match record_one(&page, &dir, &event).await {
-                        Ok(Some(exchange)) => sink.push(seq, exchange),
-                        Ok(None) => {}
-                        Err(e) => eprintln!("record {}: {e:#}", event.request.url),
-                    }
-                    if let Err(e) = page
-                        .execute(ContinueRequestParams::new(event.request_id.clone()))
-                        .await
-                    {
-                        eprintln!("continue {}: {e:#}", event.request.url);
-                    }
-                    drop(slot);
-                });
+        let browser = Arc::new(RwLock::new(browser));
+        let interception: Arc<Mutex<Option<Interception>>> = Arc::default();
+        let opened: Arc<Mutex<Vec<Page>>> = Arc::default();
+        let opener = tokio::spawn(
+            Opened {
+                browser: browser.clone(),
+                setup,
+                interception: interception.clone(),
+                inflight: inflight.clone(),
+                failed: failed.clone(),
+                pages: opened.clone(),
             }
-        }));
+            .run(attached),
+        );
+
+        Ok(Self {
+            browser,
+            handler,
+            tasks: vec![tokio::spawn(tracking)],
+            opener,
+            temp_profile,
+            page,
+            interception,
+            opened,
+            inflight,
+            persistent: Mutex::default(),
+            failed,
+        })
+    }
+
+    /// Records every response the page, and every page it opens, receives into `dir`.
+    pub async fn record(&mut self, dir: ArchiveDir) -> Result<Recording> {
+        let recording = Recording::default();
+        self.record_streams(&recording).await?;
+        self.intercept(Interception::Record {
+            dir,
+            sink: recording.clone(),
+            seq: Arc::default(),
+            slots: Arc::new(Semaphore::new(RECORD_CONCURRENCY)),
+        })
+        .await?;
         Ok(recording)
     }
 
@@ -325,7 +274,7 @@ impl Session {
         Ok(())
     }
 
-    /// Answers every request from the archive; nothing reaches the network.
+    /// Answers requests from the main page and its popups from the archive.
     /// An unrecorded request to a `never_finished` URL (without query) is held
     /// open, as the live server held it. With `streams` (`None`: the archive
     /// predates stream recording), `WebSocket` and `EventSource` play the
@@ -341,28 +290,14 @@ impl Session {
         if let Some(streams) = streams {
             self.replay_streams(streams, misses.clone()).await?;
         }
-        let index = ReplayIndex::new(&exchanges);
-        let mut paused = self.page.event_listener::<EventRequestPaused>().await?;
-        self.page
-            .execute(
-                fetch::EnableParams::builder()
-                    .pattern(RequestPattern::builder().url_pattern("*").build())
-                    .build(),
-            )
-            .await?;
-        let page = self.page.clone();
-        let replayer = Replayer {
-            index,
+        self.intercept(Interception::Replay(Arc::new(Replayer {
+            index: ReplayIndex::new(&exchanges),
             exchanges,
             dir,
             misses: misses.clone(),
             never_finished,
-        };
-        self.tasks.push(tokio::spawn(async move {
-            while let Some(event) = paused.next().await {
-                replayer.answer(&page, &event).await;
-            }
-        }));
+        })))
+        .await?;
         Ok(misses)
     }
 
@@ -398,6 +333,16 @@ impl Session {
                 }
             }
         }));
+        Ok(())
+    }
+
+    /// Intercepts the page's requests, and those of pages opened from now on.
+    async fn intercept(&mut self, how: Interception) -> Result<()> {
+        let answering = how.start(self.page.clone()).await?;
+        self.tasks.push(tokio::spawn(answering));
+        if let Ok(mut current) = self.interception.lock() {
+            *current = Some(how);
+        }
         Ok(())
     }
 
@@ -525,7 +470,7 @@ impl Session {
     /// page's frame, a blank tab has none. The tab is closed afterwards.
     /// Errors when the browser could not load the URL at all.
     pub async fn load_resource(&self, url: &str) -> Result<Loaded> {
-        let tab = self.browser.new_page("about:blank").await?;
+        let tab = self.browser.read().await.new_page("about:blank").await?;
         let loaded = load_in(&tab, url).await;
         if let Err(e) = tab.close().await {
             eprintln!("close helper tab: {e:#}");
@@ -539,7 +484,18 @@ impl Session {
         Ok(self.page.screenshot(params).await?)
     }
 
+    /// Loads `url` in the page. Popups and tabs opened earlier are closed first:
+    /// the page starts as if it were the only tab.
     pub async fn goto(&self, url: &str) -> Result<()> {
+        let opened = self
+            .opened
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        for page in opened {
+            // A popup that closed itself (the end of an OAuth flow) is gone already.
+            let _ = page.close().await;
+        }
         if let Ok(mut map) = self.inflight.lock() {
             map.clear();
         }
@@ -547,16 +503,25 @@ impl Session {
         Ok(())
     }
 
-    /// Blocks until the user closes the browser window.
+    /// Blocks until the user closes the browser window. Pages opened meanwhile
+    /// are still adopted, so the browser is checked for exit, not waited on.
     pub async fn wait_closed(mut self) -> Result<()> {
-        let waited = self.browser.wait().await;
+        let waited = loop {
+            match self.browser.write().await.try_wait() {
+                Ok(None) => {}
+                done => break done,
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
         self.release();
         waited.map(|_| ()).map_err(Into::into)
     }
 
     pub async fn close(mut self) -> Result<()> {
-        let closed = self.browser.close().await;
-        let _ = self.browser.wait().await;
+        let mut browser = self.browser.write().await;
+        let closed = browser.close().await;
+        let _ = browser.wait().await;
+        drop(browser);
         self.release();
         closed.map(|_| ()).map_err(Into::into)
     }
@@ -566,6 +531,7 @@ impl Session {
         for task in &self.tasks {
             task.abort();
         }
+        self.opener.abort();
         self.handler.abort();
         if let Some(p) = &self.temp_profile {
             let _ = std::fs::remove_dir_all(p);
@@ -578,7 +544,17 @@ impl Drop for Session {
     /// browser and waits briefly for it to exit, so it stops writing to the
     /// temporary profile before `release` deletes it.
     fn drop(&mut self) {
-        if let Some(child) = self.browser.get_mut_child() {
+        // The adopting task may hold the browser for a moment; once aborted it lets go.
+        self.opener.abort();
+        let mut browser = None;
+        for _ in 0..100 {
+            browser = self.browser.try_write().ok();
+            if browser.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if let Some(child) = browser.as_mut().and_then(|b| b.get_mut_child()) {
             let child = child.as_mut_inner();
             if matches!(child.try_wait(), Ok(None)) && child.start_kill().is_ok() {
                 for _ in 0..100 {
@@ -589,6 +565,7 @@ impl Drop for Session {
                 }
             }
         }
+        drop(browser);
         self.release();
     }
 }
@@ -804,6 +781,286 @@ impl Misses {
         if let Ok(mut n) = self.body_differs.lock() {
             *n += 1;
         }
+    }
+}
+
+/// What every page gets before its first document runs: the main page at
+/// launch, popups and new tabs when they open.
+#[derive(Debug, Clone)]
+struct PageSetup {
+    determinism_js: String,
+    headers: Vec<(String, String)>,
+}
+
+impl PageSetup {
+    async fn apply(&self, page: &Page) -> Result<()> {
+        // Service workers fetch outside the page's interception; bypass them so
+        // every request is seen by record and replay.
+        page.execute(SetBypassServiceWorkerParams::new(true))
+            .await?;
+        // A cached resource comes back as a bodiless 304, which cannot be replayed.
+        page.execute(SetCacheDisabledParams::new(true)).await?;
+        page.execute(AddScriptToEvaluateOnNewDocumentParams::new(
+            self.determinism_js.clone(),
+        ))
+        .await?;
+        if !self.headers.is_empty() {
+            let map: serde_json::Map<String, serde_json::Value> = self
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                .collect();
+            page.execute(SetExtraHttpHeadersParams::new(Headers::new(map)))
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// Subscribes to `page`'s network events and returns the loop that keeps
+/// `inflight` (requests the page waits for) and `failed` up to date.
+async fn track_inflight(
+    page: &Page,
+    inflight: Arc<Mutex<HashMap<String, Inflight>>>,
+    failed_urls: Arc<Mutex<Vec<String>>>,
+) -> Result<impl Future<Output = ()> + Send + 'static> {
+    let mut sent = page.event_listener::<EventRequestWillBeSent>().await?;
+    let mut done = page.event_listener::<EventLoadingFinished>().await?;
+    let mut failed = page.event_listener::<EventLoadingFailed>().await?;
+    Ok(async move {
+        loop {
+            // `biased`: the three listeners are separate channels. Events are
+            // queued in protocol order, so draining `sent` first guarantees a
+            // request is added before its finish removes it; a random pick
+            // could remove first and leave the request "in flight" forever.
+            let (id, started) = tokio::select! {
+                biased;
+                Some(e) = sent.next() => {
+                    // Streams never finish loading; they are not part of "settled".
+                    let streaming = matches!(e.r#type, Some(ResourceType::EventSource | ResourceType::WebSocket));
+                    let finite = matches!(e.r#type, Some(ResourceType::Document | ResourceType::Script | ResourceType::Stylesheet | ResourceType::Image | ResourceType::Font));
+                    let request = Inflight { url: strip_query(&e.request.url), may_stay_open: !finite };
+                    (e.request_id.inner().clone(), (!streaming).then_some(request))
+                }
+                Some(e) = done.next() => (e.request_id.inner().clone(), None),
+                Some(e) = failed.next() => {
+                    let id = e.request_id.inner().clone();
+                    let url = inflight
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&id).map(|r| r.url.clone()));
+                    // ERR_ABORTED (a navigation cutting off requests) is not a failure.
+                    if e.canceled != Some(true)
+                        && let (Some(url), Ok(mut list)) = (url, failed_urls.lock())
+                    {
+                        list.push(url);
+                    }
+                    (id, None)
+                }
+                else => break,
+            };
+            if let Ok(mut map) = inflight.lock() {
+                match started {
+                    Some(request) => map.insert(id, request),
+                    None => map.remove(&id),
+                };
+            }
+        }
+    })
+}
+
+/// How a page's requests are intercepted; the same for the main page and the
+/// pages it opens, so one recording (in one event order) or one archive
+/// covers them all.
+#[derive(Clone)]
+enum Interception {
+    Record {
+        dir: ArchiveDir,
+        sink: Recording,
+        /// Taken on arrival, across all pages: the recording's event order.
+        seq: Arc<AtomicU64>,
+        slots: Arc<Semaphore>,
+    },
+    Replay(Arc<Replayer>),
+}
+
+impl Interception {
+    /// Enables `Fetch` on `page` and returns the loop answering its paused requests.
+    async fn start(&self, page: Arc<Page>) -> Result<impl Future<Output = ()> + Send + 'static> {
+        let mut paused = page.event_listener::<EventRequestPaused>().await?;
+        let mut pattern = RequestPattern::builder().url_pattern("*");
+        if matches!(self, Self::Record { .. }) {
+            pattern = pattern.request_stage(RequestStage::Response);
+        }
+        page.execute(
+            fetch::EnableParams::builder()
+                .pattern(pattern.build())
+                .build(),
+        )
+        .await?;
+        let how = self.clone();
+        Ok(async move {
+            match how {
+                // A media-heavy page pauses hundreds of responses at once and a
+                // large video body can take longer than the CDP timeout, so each
+                // response is handled on its own (a slow one blocks no other).
+                // The sequence number keeps the recording in the browser's event
+                // order, which decides which response replay serves first.
+                Interception::Record {
+                    dir,
+                    sink,
+                    seq,
+                    slots,
+                } => {
+                    while let Some(event) = paused.next().await {
+                        let seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        let Ok(slot) = slots.clone().acquire_owned().await else {
+                            break;
+                        };
+                        let (page, dir, sink) = (page.clone(), dir.clone(), sink.clone());
+                        tokio::spawn(async move {
+                            match record_one(&page, &dir, &event).await {
+                                Ok(Some(exchange)) => sink.push(seq, exchange),
+                                Ok(None) => {}
+                                Err(e) => eprintln!("record {}: {e:#}", event.request.url),
+                            }
+                            if let Err(e) = page
+                                .execute(ContinueRequestParams::new(event.request_id.clone()))
+                                .await
+                            {
+                                eprintln!("continue {}: {e:#}", event.request.url);
+                            }
+                            drop(slot);
+                        });
+                    }
+                }
+                Interception::Replay(replayer) => {
+                    while let Some(event) = paused.next().await {
+                        replayer.answer(&page, &event).await;
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// Adopts the pages the site opens (`window.open`, `target=_blank`, OAuth
+/// popups): each is paused at its start by the browser-level auto-attach, gets
+/// the page's setup, its network tracking and the current interception, then
+/// runs. Targets nobody opened (wret's own helper tabs, service workers) are
+/// let go untouched.
+struct Opened {
+    browser: Arc<RwLock<Browser>>,
+    setup: PageSetup,
+    interception: Arc<Mutex<Option<Interception>>>,
+    inflight: Arc<Mutex<HashMap<String, Inflight>>>,
+    failed: Arc<Mutex<Vec<String>>>,
+    pages: Arc<Mutex<Vec<Page>>>,
+}
+
+impl Opened {
+    async fn run(
+        self,
+        mut attached: impl futures::Stream<Item = Arc<EventAttachedToTarget>> + Unpin,
+    ) {
+        // Dropped with this task: the opened pages' loops stop with it.
+        let mut loops = JoinSet::new();
+        while let Some(event) = attached.next().await {
+            eprintln!(
+                "DEBUG attached type={} opener={:?} waiting={} session={:?} url={}",
+                event.target_info.r#type,
+                event.target_info.opener_id,
+                event.waiting_for_debugger,
+                event.session_id,
+                event.target_info.url
+            );
+            let opened =
+                event.target_info.r#type == "page" && event.target_info.opener_id.is_some();
+            // Settle waits while the page is set up: its requests start only after.
+            let marker = format!("target:{}", event.target_info.target_id.inner());
+            if let (true, Ok(mut map)) = (opened, self.inflight.lock()) {
+                let url = strip_query(&event.target_info.url);
+                map.insert(
+                    marker.clone(),
+                    Inflight {
+                        url,
+                        may_stay_open: false,
+                    },
+                );
+            }
+            let adopted = if opened {
+                match self.adopt(&event, &mut loops).await {
+                    Ok(page) => Some(page),
+                    Err(e) => {
+                        eprintln!("opened page {}: {e:#}", event.target_info.url);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            // Our auto-attach session holds the new target paused until it is
+            // told to run, or until it detaches. If the page handle uses that
+            // very session, keep it and run; otherwise detach it.
+            let resumed = match &adopted {
+                Some(page) if page.session_id() == &event.session_id => page
+                    .execute(RunIfWaitingForDebuggerParams::default())
+                    .await
+                    .map(|_| ()),
+                _ => self
+                    .browser
+                    .read()
+                    .await
+                    .execute(
+                        DetachFromTargetParams::builder()
+                            .session_id(event.session_id.clone())
+                            .build(),
+                    )
+                    .await
+                    .map(|_| ()),
+            };
+            eprintln!(
+                "DEBUG resumed {:?} adopted_session={:?}",
+                resumed.as_ref().err().map(|e| e.to_string()),
+                adopted.as_ref().map(|p| p.session_id().clone())
+            );
+            if let Err(e) = resumed {
+                eprintln!("resume {}: {e:#}", event.target_info.url);
+            }
+            if let Ok(mut map) = self.inflight.lock() {
+                map.remove(&marker);
+            }
+            if let (Some(page), Ok(mut pages)) = (adopted, self.pages.lock()) {
+                pages.push(page);
+            }
+        }
+    }
+
+    /// Sets up an opened page while it is paused, before its document loads.
+    async fn adopt(&self, event: &EventAttachedToTarget, loops: &mut JoinSet<()>) -> Result<Page> {
+        let page = self.page_of(event).await?;
+        // The handle may use a session the browser library attached on its
+        // own, where nothing is enabled yet.
+        page.execute(network::EnableParams::default()).await?;
+        self.setup.apply(&page).await?;
+        loops.spawn(track_inflight(&page, self.inflight.clone(), self.failed.clone()).await?);
+        let how = self.interception.lock().ok().and_then(|h| h.clone());
+        if let Some(how) = how {
+            loops.spawn(how.start(Arc::new(page.clone())).await?);
+        }
+        Ok(page)
+    }
+
+    /// The browser library's handle for the attached target, once it knows the target.
+    async fn page_of(&self, event: &EventAttachedToTarget) -> Result<Page> {
+        let target = event.target_info.target_id.clone();
+        for _ in 0..100 {
+            if let Ok(page) = self.browser.read().await.get_page(target.clone()).await {
+                return Ok(page);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::bail!("no page handle for target {target:?} after 5s")
     }
 }
 
@@ -1049,6 +1306,9 @@ fn launch_args(opts: &BrowserOptions) -> Vec<String> {
         // set up on the page, so out-of-process iframes would bypass record and replay.
         "disable-site-isolation-trials".to_string(),
         "disable-features=IsolateOrigins,site-per-process".to_string(),
+        // Clicks are run by script, not by a user gesture: without this,
+        // `window.open` from a click handler is blocked and no popup opens.
+        "disable-popup-blocking".to_string(),
         format!("fingerprint={}", 10_000 + nanos() % 90_000),
     ];
     if opts.no_sandbox {

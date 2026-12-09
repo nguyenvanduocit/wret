@@ -40,10 +40,11 @@ cat "$work/capture.log" >&2
 echo "== archive contents"
 python3 - "$work/archive/archive.json" <<'EOF'
 import json, sys
-urls = {x["url"].split("/", 3)[3] for x in json.load(open(sys.argv[1]))["exchanges"]}
+urls = {x["url"].split("/", 3)[3].split("?")[0] for x in json.load(open(sys.argv[1]))["exchanges"]}
 need = {"bottom.png": "lazy image below the fold", "more.json": "content loaded on scroll",
         "frame.js": "cross-site iframe subresource", "data.txt": "range request",
-        "app.js.map": "source map (in-page fetch)", "csp.js.map": "source map the CSP blocks"}
+        "app.js.map": "source map (in-page fetch)", "csp.js.map": "source map the CSP blocks",
+        "popup.html": "popup document (window.open)", "popup.json": "request made by the popup"}
 rand = [u for u in urls if u.startswith("r/") and u.endswith(".json")]
 if not rand:
     sys.exit("missing from archive: /r/<uuid>.json (rand.html did not run)")
@@ -125,6 +126,10 @@ for s in states:
     if not (root / "bodies" / s["screenshot"]).read_bytes().startswith(b"\x89PNG"):
         sys.exit(f"state {s['id']} screenshot is not a PNG")
 print(f"{len(states)} states carry dom, text and a PNG screenshot")
+signed = [s["id"] for s in states if "Signed in as demo" in s["text"]]
+if not signed:
+    sys.exit("no state shows the popup's answer (Signed in as demo)")
+print(f"state {signed[0]} shows what the popup reported to its opener")
 EOF2
 
 echo "== export"

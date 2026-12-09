@@ -9,6 +9,14 @@
 <p>Range B: <span id="r2">not read</span></p>
 <button id="more">Read more</button>
 <a href="/page2.html">Second page</a>
+<button id="signin">Sign in</button>
+<p id="signed">Signed out</p>
+<script>
+document.getElementById('signin').onclick = () => window.open('/popup.html', 'auth', 'width=420,height=320');
+addEventListener('message', (e) => {
+  if (e.origin === location.origin) document.getElementById('signed').textContent = e.data;
+});
+</script>
 <iframe id="frame" width="300" height="60"></iframe>
 <div style="height: 4000px"></div>
 <img loading="lazy" src="/bottom.png" alt="bottom">
