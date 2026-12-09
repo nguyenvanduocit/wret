@@ -276,9 +276,11 @@ for s in archive["streams"]:
             f["data"] = "echo:tampered"
 json.dump(archive, open(sys.argv[1], "w"))
 EOF13
-if "$wret" verify "$work/ws-archive" --cases 2 "${browser_args[@]}" > "$work/verify-ws.txt"; then
-  fail "verify should fail when the recorded WebSocket reply changes"
-fi
+code=0
+"$wret" verify "$work/ws-archive" --cases 2 "${browser_args[@]}" > "$work/verify-ws.txt" 2>&1 || code=$?
+[ "$code" = 1 ] || fail "verify should exit 1 when the recorded WebSocket reply changes, got $code"
+grep -q "content differs" "$work/verify-ws.txt" \
+  || fail "verify should fail on page content when the WebSocket reply changes: $(tail -5 "$work/verify-ws.txt")"
 echo "verify fails when the replayed WebSocket reply differs from the recording"
 
 echo "== verify a broken replica"
