@@ -147,7 +147,10 @@ for s in states:
     if not (root / "bodies" / s["screenshot"]).read_bytes().startswith(b"\x89PNG"):
         sys.exit(f"state {s['id']} screenshot is not a PNG")
 print(f"{len(states)} states carry dom, text and a PNG screenshot")
-signed = [s["id"] for s in states if "Signed in as demo" in s["text"]]
+signed = [
+    s["id"] for s in states
+    if "Signed in as demo" in (root / "bodies" / s["text"]).read_text(encoding="utf-8")
+]
 if not signed:
     sys.exit("no state shows the popup's answer (Signed in as demo)")
 print(f"state {signed[0]} shows what the popup reported to its opener")

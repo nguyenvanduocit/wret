@@ -518,6 +518,7 @@ impl Session {
     }
 
     pub async fn close(mut self) -> Result<()> {
+        self.opener.abort();
         let mut browser = self.browser.write().await;
         let closed = browser.close().await;
         let _ = browser.wait().await;
@@ -966,16 +967,13 @@ impl Opened {
         // Dropped with this task: the opened pages' loops stop with it.
         let mut loops = JoinSet::new();
         while let Some(event) = attached.next().await {
-            eprintln!(
-                "DEBUG attached type={} opener={:?} waiting={} session={:?} url={}",
-                event.target_info.r#type,
-                event.target_info.opener_id,
-                event.waiting_for_debugger,
-                event.session_id,
-                event.target_info.url
-            );
-            let opened =
-                event.target_info.r#type == "page" && event.target_info.opener_id.is_some();
+            // Chromium can also report a secondary, already-running session
+            // for the same target. Set up interception once, while it is paused.
+            if !event.waiting_for_debugger {
+                continue;
+            }
+            let is_page = event.target_info.r#type == "page";
+            let opened = is_page && event.target_info.opener_id.is_some();
             // Settle waits while the page is set up: its requests start only after.
             let marker = format!("target:{}", event.target_info.target_id.inner());
             if let (true, Ok(mut map)) = (opened, self.inflight.lock()) {
@@ -988,11 +986,16 @@ impl Opened {
                     },
                 );
             }
-            let adopted = if opened {
-                match self.adopt(&event, &mut loops).await {
+            let page = if is_page {
+                let page = if opened {
+                    self.adopt(&event, &mut loops).await
+                } else {
+                    self.page_of(&event).await
+                };
+                match page {
                     Ok(page) => Some(page),
                     Err(e) => {
-                        eprintln!("opened page {}: {e:#}", event.target_info.url);
+                        eprintln!("initialize page {}: {e:#}", event.target_info.url);
                         None
                     }
                 }
@@ -1002,7 +1005,7 @@ impl Opened {
             // Our auto-attach session holds the new target paused until it is
             // told to run, or until it detaches. If the page handle uses that
             // very session, keep it and run; otherwise detach it.
-            let resumed = match &adopted {
+            let resumed = match &page {
                 Some(page) if page.session_id() == &event.session_id => page
                     .execute(RunIfWaitingForDebuggerParams::default())
                     .await
@@ -1019,18 +1022,13 @@ impl Opened {
                     .await
                     .map(|_| ()),
             };
-            eprintln!(
-                "DEBUG resumed {:?} adopted_session={:?}",
-                resumed.as_ref().err().map(|e| e.to_string()),
-                adopted.as_ref().map(|p| p.session_id().clone())
-            );
             if let Err(e) = resumed {
                 eprintln!("resume {}: {e:#}", event.target_info.url);
             }
             if let Ok(mut map) = self.inflight.lock() {
                 map.remove(&marker);
             }
-            if let (Some(page), Ok(mut pages)) = (adopted, self.pages.lock()) {
+            if let (true, Some(page), Ok(mut pages)) = (opened, page, self.pages.lock()) {
                 pages.push(page);
             }
         }
