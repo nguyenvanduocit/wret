@@ -1,0 +1,11 @@
+<!doctype html><title>Sign in</title><p>Signing in…</p>
+<script>
+// OAuth-style popup: it loads its own data, reports to the opener and closes.
+// The id comes from crypto: replay matches it only when the popup gets the
+// same determinism script as the page.
+const nonce = crypto.randomUUID();
+fetch('/popup.json?nonce=' + nonce).then((r) => r.json()).then((j) => {
+  window.opener.postMessage('Signed in as ' + j.user + ' (' + nonce.slice(0, 8) + ')', location.origin);
+  window.close();
+});
+</script>
