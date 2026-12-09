@@ -60,6 +60,11 @@ Decisions to keep:
   → `disable_default_args()` and pass our own. Each session gets its own temp profile.
 - verify uses `proptest` directly, not `proptest-state-machine`: that crate's model
   constructors take no arguments, so a graph loaded at runtime would need a global.
+- `graph::fingerprint` collapses whitespace and turns every digit run into `#`, so
+  clocks, counters and relative dates do not split one page into many states. The cost:
+  pages that differ only in numbers ("Cart has 1 item" vs "Cart has 3 items") are one
+  state, so capture does not explore them separately and verify does not catch a
+  replica that shows the wrong number.
 - Next.js `_rsc` is a SHA-256 of the router headers, not a random cache-buster. Keep
   it in the replay key.
 - chromiumoxide adds `--` to every arg: write switches WITHOUT dashes (`launch_args`),

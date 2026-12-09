@@ -631,4 +631,33 @@ mod tests {
         anyhow::ensure!(kinds == ["Other", "Fetch", "Script"], "{kinds:?}");
         Ok(())
     }
+
+    #[test]
+    fn dangerous_label_skips_data_changing_clicks_only() -> anyhow::Result<()> {
+        let danger = Regex::new(DANGEROUS_LABEL)?;
+        for label in [
+            "Delete",
+            "Log out",
+            "Logout",
+            "SIGN OUT",
+            "Pay now",
+            "Place order",
+            "Cancel subscription",
+            "Xóa giỏ hàng",
+            "Đăng xuất",
+        ] {
+            anyhow::ensure!(danger.is_match(label), "should skip {label:?}");
+        }
+        for label in [
+            "Display",
+            "Payments history",
+            "Subscribe",
+            "Cancel",
+            "Sender",
+            "Log in",
+        ] {
+            anyhow::ensure!(!danger.is_match(label), "should click {label:?}");
+        }
+        Ok(())
+    }
 }
